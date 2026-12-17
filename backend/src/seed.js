@@ -1,0 +1,121 @@
+'use strict';
+/**
+ * Demo seed: 1 vendeur + 1 livreur + 5 produits + 5 commandes (statuts variés).
+ * Usage: npm run seed          (skips if demo vendeur already exists)
+ *        npm run seed -- --force   (deletes demo data and recreates it)
+ * Demo password from SEED_PASSWORD (.env), default demo1234 — local demo only.
+ */
+require('dotenv').config();
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const { User, Product, Order, Settings, CashConfirmation, Counter } = require('./models');
+const { connectDb } = require('./config/db');
+
+const VENDEUR_EMAIL = process.env.SEED_VENDEUR_EMAIL || 'demo@wassel.ma';
+const LIVREUR_EMAIL = process.env.SEED_LIVREUR_EMAIL || 'livreur@wassel.ma';
+const PASSWORD = process.env.SEED_PASSWORD || 'demo1234';
+
+async function main() {
+  await connectDb(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/wassel_cod');
+  const force = process.argv.includes('--force');
+  let vendeur = await User.findOne({ email: VENDEUR_EMAIL });
+  if (vendeur && !force) {
+    console.log('[seed] Démo déjà présente, rien à faire. (--force pour recréer)');
+    return mongoose.disconnect();
+  }
+  if (vendeur && force) {
+    await Order.deleteMany({ sellerId: vendeur._id });
+    await Product.deleteMany({ sellerId: vendeur._id });
+    await Settings.deleteMany({ sellerId: vendeur._id });
+    await CashConfirmation.deleteMany({ sellerId: vendeur._id });
+    await Counter.deleteMany({ key: new RegExp(`^${vendeur._id}:`) });
+    await User.deleteMany({ sellerId: vendeur._id });
+    await User.deleteOne({ _id: vendeur._id });
+    console.log('[seed] Ancienne démo supprimée.');
+  }
+
+  const passwordHash = await bcrypt.hash(PASSWORD, 10);
+  vendeur = await User.create({
+    name: 'Démo Vendeur', email: VENDEUR_EMAIL, phone: '0600000000',
+    role: 'vendeur', passwordHash,
+  });
+  const livreur = await User.create({
+    name: 'Démo Livreur', email: LIVREUR_EMAIL, phone: '0600000099',
+    role: 'livreur', sellerId: vendeur._id, commissionPerDelivery: 20, passwordHash,
+  });
+  await Settings.create({
+    sellerId: vendeur._id, shopName: 'Wassel Démo', shopPhone: '0600000000',
+    commissionPerDelivery: 20, adCostPerOrder: 30, returnFee: 25, codFeePercent: 0,
+    lowStockThreshold: 5,
+    cityFees: [
+      { city: 'Nador', fee: 20 }, { city: 'Oujda', fee: 20 },
+      { city: 'Berkane', fee: 20 }, { city: 'Casablanca', fee: 29 },
+    ],
+  });
+
+  const demoProducts = [
+    ['Démo — Chaussures Running', '42 · Noir', 249, 120, 14],
+    ['Démo — Sac bandoulière', 'Marron', 179, 80, 8],
+    ['Démo — Montre connectée', 'Noir', 199, 90, 20],
+    ["Démo — Huile d'argan", '100 ml', 89, 35, 30],
+    ['Démo — Ensemble sport', 'L · Gris', 229, 110, 10],
+  ];
+  const products = [];
+  for (const [i, [name, variant, price, costPrice, stock]] of demoProducts.entries()) {
+    products.push(await Product.create({
+      sellerId: vendeur._id, name, variant, price, costPrice, stock,
+      barcode: `PRD-${String(i + 1).padStart(6, '0')}`,
+    }));
+  }
+  await Counter.create({ key: `${vendeur._id}:product`, seq: 5 });
+
+  const year = new Date().getFullYear();
+  const demoOrders = [
+    // client, phone, city, address, source, productIdx, qty, fee, finalStatus, cash
+    ['Démo — Yassine B.', '0600000001', 'Nador', 'Quartier centre', 'près du marché', 'whatsapp', 0, 1, 20, 'en_livraison', null],
+    ['Démo — Sara M.', '0600000002', 'Oujda', 'Boulevard Mohammed V', '', 'instagram', 1, 1, 20, 'confirmee', null],
+    ['Démo — Omar K.', '0600000003', 'Casablanca', 'Maârif, rue de la Liberté', '', 'site_web', 2, 1, 29, 'nouvelle', null],
+    ['Démo — Khadija R.', '0600000004', 'Berkane', 'Quartier Al Qods', '', 'facebook', 3, 2, 20, 'preparee', null],
+    ['Démo — Mehdi A.', '0600000005', 'Nador', 'Avenue Hassan II', '', 'whatsapp', 4, 1, 20, 'livree', 249],
+  ];
+  const path = ['nouvelle', 'confirmee', 'preparee', 'en_livraison', 'livree'];
+  const labels = { nouvelle: 'Commande créée — Nouvelle', confirmee: 'Confirmée', preparee: 'Préparée — colis prêt, stock retiré', en_livraison: 'En livraison', livree: 'Livrée' };
+
+  for (const [i, [name, phone, city, address, landmark, source, pIdx, qty, fee, finalStatus, cash]] of demoOrders.entries()) {
+    const p = products[pIdx];
+    const steps = path.slice(0, path.indexOf(finalStatus) + 1);
+    // Mirror stock effects: reserve at confirmee, out at preparee.
+    if (steps.includes('preparee')) { p.stock -= qty; }
+    else if (steps.includes('confirmee')) { p.reserved += qty; }
+    await p.save();
+    await Order.create({
+      sellerId: vendeur._id,
+      livreurId: ['en_livraison', 'livree'].includes(finalStatus) ? livreur._id : null,
+      number: `WSL-${year}-${String(i + 1).padStart(6, '0')}`,
+      client: { name, phone, city, address, landmark },
+      source,
+      items: [{ productId: p._id, name: p.name, variant: p.variant, qty, unitPrice: p.price, unitCost: p.costPrice }],
+      deliveryFee: fee,
+      total: p.price * qty + fee,
+      status: finalStatus,
+      cashReceived: cash,
+      commission: finalStatus === 'livree' ? 20 : null,
+      deliveredAt: finalStatus === 'livree' ? new Date() : null,
+      carrier: 'Livreur propre',
+      risk: { score: 0, level: 'faible', reasons: [] },
+      events: steps.map((s) => ({
+        by: vendeur._id, kind: 'status',
+        label: s === 'livree' ? `Livrée — cash reçu ${cash} MAD` : labels[s],
+      })),
+    });
+  }
+  await Counter.create({ key: `${vendeur._id}:order`, seq: 5 });
+
+  console.log('[seed] Démo créée:');
+  console.log(`  Vendeur: ${VENDEUR_EMAIL} / ${PASSWORD}`);
+  console.log(`  Livreur: ${LIVREUR_EMAIL} / ${PASSWORD}`);
+  console.log('  5 produits PRD-000001..5, 5 commandes WSL-…-000001..5 (dont 1 livrée 249 MAD)');
+  await mongoose.disconnect();
+}
+
+main().catch((err) => { console.error('[seed]', err); process.exit(1); });

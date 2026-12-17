@@ -1,0 +1,853 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, downloadCsv, getToken, getUser, saveSession, clearSession } from './api.js';
+import { STATUS, NEXT, SOURCES, REFUSALS, mad, waLink, whatsappTemplate, darijaScript, ageLabel } from './utils.js';
+import Barcode from './Barcode.jsx';
+import { ProductTicket, OrderTicket, PrintOverlay } from './Tickets.jsx';
+
+const NAV_VENDEUR = [
+  ['accueil', '🏠 Accueil'], ['confirmer', '📞 Confirmer'], ['commandes', '📦 Commandes'],
+  ['produits', '🏷 Produits'], ['scanner', '📷 Scanner'], ['cash', '💵 Cash'],
+  ['stats', '📊 Stats'], ['reglages', '⚙ Réglages'],
+];
+const NAV_LIVREUR = [
+  ['accueil', '🏠 Accueil'], ['commandes', '🚚 Livraisons'], ['scanner', '📷 Scanner'], ['cash', '💵 Mon cash'],
+];
+
+function Auth({ onLogin }) {
+  const [mode, setMode] = useState('login');
+  const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', shopName: '' });
+  const [error, setError] = useState('');
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  async function submit(e) {
+    e.preventDefault(); setError('');
+    try {
+      const data = await api(mode === 'login' ? '/auth/login' : '/auth/register', { method: 'POST', body: form });
+      saveSession(data.token, data.user);
+      onLogin(data.user);
+    } catch (err) { setError(err.message); }
+  }
+  return (
+    <div className="auth-wrap">
+      <div className="logo" style={{ fontSize: '2rem' }}>Wassel <span>COD</span></div>
+      <p className="muted">Paiement à la livraison au Maroc: tickets code-barres, confirmation, livraison, cash. Aucune commande perdue, aucun cash perdu.</p>
+      <form className="card" onSubmit={submit}>
+        <h1>{mode === 'login' ? 'Connexion' : 'Créer ma boutique'}</h1>
+        {error && <div className="error">{error}</div>}
+        {mode === 'register' && (<>
+          <label>Nom</label><input value={form.name} onChange={set('name')} required />
+          <label>Nom de la boutique</label><input value={form.shopName} onChange={set('shopName')} />
+          <label>Téléphone</label><input value={form.phone} onChange={set('phone')} placeholder="06…" />
+        </>)}
+        <label>Email</label><input type="email" value={form.email} onChange={set('email')} required />
+        <label>Mot de passe</label><input type="password" value={form.password} onChange={set('password')} required />
+        <button className="btn primary big" style={{ width: '100%' }}>
+          {mode === 'login' ? 'Se connecter' : 'Créer le compte vendeur'}
+        </button>
+        <p className="hint">
+          {mode === 'login'
+            ? <>Pas de compte? <a href="#" onClick={(e) => { e.preventDefault(); setMode('register'); }}>Créer ma boutique</a></>
+            : <>Déjà un compte? <a href="#" onClick={(e) => { e.preventDefault(); setMode('login'); }}>Se connecter</a></>}
+        </p>
+        <p className="hint">Démo locale (après <code>npm run seed</code>): demo@wassel.ma / demo1234 · livreur@wassel.ma / demo1234</p>
+      </form>
+    </div>
+  );
+}
+
+export default function App() {
+  const [user, setUser] = useState(getToken() ? getUser() : null);
+  const [view, setView] = useState('accueil');
+  const [data, setData] = useState({ products: [], orders: [], queue: [], settings: {}, stats: null, cash: null, livreurs: [] });
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [printTicket, setPrintTicket] = useState(null);
+  const [selected, setSelected] = useState(null);
+
+  const reload = useCallback(async () => {
+    if (!user) return;
+    try {
+      const [products, orders, settings, stats, cash] = await Promise.all([
+        api('/products'), api('/orders'), api('/settings'), api('/stats/summary'), api('/cash/today'),
+      ]);
+      let queue = [], livreurs = [];
+      if (user.role === 'vendeur') {
+        [queue, livreurs] = await Promise.all([
+          api('/orders/confirmation-queue').then((d) => d.queue),
+          api('/auth/livreurs').then((d) => d.livreurs),
+        ]);
+      }
+      setData({ products: products.products, orders: orders.orders, settings: settings.settings, stats, cash, queue, livreurs });
+      setError('');
+    } catch (err) {
+      if (/Connexion|Session/.test(err.message)) { clearSession(); setUser(null); }
+      else setError(err.message);
+    }
+  }, [user]);
+
+  useEffect(() => { reload(); }, [reload]);
+
+  if (!user) return <Auth onLogin={setUser} />;
+  const ctx = { user, data, reload, setError, setNotice, setPrintTicket, selected, setSelected, setView };
+  const nav = user.role === 'vendeur' ? NAV_VENDEUR : NAV_LIVREUR;
+
+  return (
+    <div className="app">
+      <div className="topbar">
+        <div className="logo">Wassel <span>COD</span></div>
+        <div className="row">
+          <span className="badge">{user.name} · {user.role}</span>
+          <button className="btn" onClick={() => { clearSession(); setUser(null); }}>Sortir</button>
+        </div>
+      </div>
+      {error && <div className="error">{error}</div>}
+      {notice && <div className="ok">{notice}</div>}
+      {view === 'accueil' && <Dashboard ctx={ctx} />}
+      {view === 'confirmer' && <Confirmation ctx={ctx} />}
+      {view === 'commandes' && (selected
+        ? <OrderDetail ctx={ctx} order={data.orders.find((o) => o._id === selected) || selected} />
+        : <Orders ctx={ctx} />)}
+      {view === 'produits' && <Products ctx={ctx} />}
+      {view === 'scanner' && <Scan ctx={ctx} />}
+      {view === 'cash' && <Cash ctx={ctx} />}
+      {view === 'stats' && <Stats ctx={ctx} />}
+      {view === 'reglages' && <SettingsView ctx={ctx} />}
+      <nav className="bottom-nav">
+        {nav.map(([key, label]) => (
+          <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); setSelected(null); setNotice(''); }}>
+            {label}{key === 'confirmer' && data.queue.length ? ` (${data.queue.length})` : ''}
+          </button>
+        ))}
+      </nav>
+      <PrintOverlay ticket={printTicket} onClose={() => setPrintTicket(null)} />
+    </div>
+  );
+}
+
+function Dashboard({ ctx }) {
+  const { data, user, setView } = ctx;
+  const s = data.stats;
+  const cash = data.cash;
+  return (
+    <div>
+      <h1>Salam {user.name} 👋</h1>
+      {s && (s.alerts.toConfirmOver24h > 0 || s.alerts.stuckInDeliveryOver48h > 0 || s.alerts.returnsToReceive > 0) && (
+        <div className="alert">
+          ⚠ {s.alerts.toConfirmOver24h} à confirmer depuis +24h · {s.alerts.stuckInDeliveryOver48h} colis bloqués +48h · {s.alerts.returnsToReceive} retours à réceptionner
+        </div>
+      )}
+      <div className="stats-grid">
+        <div className="stat"><div className="v">{data.queue.length}</div><div className="l">À confirmer</div></div>
+        <div className="stat"><div className="v">{data.orders.filter((o) => o.status === 'en_livraison').length}</div><div className="l">En livraison</div></div>
+        <div className="stat"><div className="v">{cash ? mad(cash.collected) : '—'}</div><div className="l">Cash collecté aujourd'hui</div></div>
+        <div className="stat"><div className="v">{cash ? mad(cash.toReturn) : '—'}</div><div className="l">À remettre au vendeur</div></div>
+        {s && <div className="stat"><div className="v">{s.profit.deliveryRate}%</div><div className="l">Taux de livraison</div></div>}
+        {s && user.role === 'vendeur' && <div className="stat"><div className="v">{mad(s.profit.netProfit)}</div><div className="l">Profit net estimé</div></div>}
+      </div>
+      {s && s.lowStock.length > 0 && (
+        <div className="alert">Stock faible: {s.lowStock.map((p) => `${p.name} (${p.available})`).join(' · ')}</div>
+      )}
+      <h2>Actions rapides</h2>
+      <div className="row">
+        {user.role === 'vendeur' && <button className="btn primary big" onClick={() => setView('confirmer')}>📞 Confirmer ({data.queue.length})</button>}
+        <button className="btn big" onClick={() => setView('scanner')}>📷 Scanner un ticket</button>
+        <button className="btn big" onClick={() => setView('commandes')}>📦 {user.role === 'livreur' ? 'Mes livraisons' : 'Commandes'}</button>
+        <button className="btn big" onClick={() => setView('cash')}>💵 Cash du jour</button>
+      </div>
+      <h2>Dernières commandes</h2>
+      {data.orders.slice(0, 5).map((o) => <OrderCard key={o._id} ctx={ctx} order={o} />)}
+      {!data.orders.length && <p className="hint">Aucune commande. Crée un produit puis une commande, ou lance le seed démo.</p>}
+    </div>
+  );
+}
+
+function OrderCard({ ctx, order }) {
+  return (
+    <div className="card order-card" onClick={() => { ctx.setSelected(order._id); ctx.setView('commandes'); }}>
+      <div className="spread">
+        <strong>{order.number}</strong>
+        <span className={`badge ${order.status}`}>{STATUS[order.status]}</span>
+      </div>
+      <div>{order.client.name} · {order.client.city} · {order.client.phone}</div>
+      <div className="muted">
+        {order.items.map((i) => `${i.name} x${i.qty}`).join(', ')} · <strong>{mad(order.total)}</strong>
+        {' '}· {SOURCES[order.source] || order.source} · il y a {ageLabel(order.createdAt)}
+        {order.risk && order.risk.level !== 'faible' && <> · <span className={`risk ${order.risk.level}`}>Risque {order.risk.level}</span></>}
+      </div>
+    </div>
+  );
+}
+
+function Confirmation({ ctx }) {
+  const { data, reload, setError, setNotice } = ctx;
+  const [scriptFor, setScriptFor] = useState(null);
+  async function act(order, fn, msg) {
+    try { await fn(); setNotice(msg); await reload(); }
+    catch (e) { setError(e.message); }
+  }
+  return (
+    <div>
+      <h1>📞 File de confirmation</h1>
+      <p className="hint">Appelle vite, confirme en darija, n'expédie jamais sans un OUI clair. Après 4 appels sans réponse: Injoignable.</p>
+      {!data.queue.length && <div className="ok">✅ Rien à confirmer. Beau travail!</div>}
+      {data.queue.map((o) => (
+        <div className="card" key={o._id}>
+          <div className="spread">
+            <strong>{o.number}</strong>
+            <span className={`badge ${o.status}`}>{STATUS[o.status]}</span>
+          </div>
+          <div>{o.client.name} · {o.client.city} · {o.client.phone}</div>
+          <div className="muted">
+            {o.items.map((i) => `${i.name} x${i.qty}`).join(', ')} · <strong>{mad(o.total)}</strong>
+            {' '}· attente {ageLabel(o.createdAt)}{o.waitingAlert ? ' ⚠ +24h' : ''}
+            {' '}· appels: {o.attempts}
+            {o.nextRelanceAt ? ` · relance ${new Date(o.nextRelanceAt).toLocaleString('fr-MA')}` : ''}
+          </div>
+          {o.risk && o.risk.reasons.length > 0 && (
+            <div className={`risk ${o.risk.level}`}>Risque {o.risk.level} ({o.risk.score}/100): {o.risk.reasons.join(' · ')}</div>
+          )}
+          <div className="row" style={{ marginTop: 8 }}>
+            <a className="btn primary" href={`tel:${o.client.phone}`}>📞 Appeler</a>
+            <a className="btn" target="_blank" rel="noreferrer"
+               href={waLink(o.client.phone, whatsappTemplate(o, data.settings))}>WhatsApp</a>
+            <button className="btn" onClick={() => setScriptFor(scriptFor === o._id ? null : o._id)}>Script darija</button>
+            <button className="btn warn" onClick={() => act(o,
+              () => api(`/orders/${o._id}/call-attempt`, { method: 'POST', body: {} }),
+              'Appel noté, relance programmée.')}>Pas de réponse</button>
+            <button className="btn primary" onClick={() => act(o,
+              () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'confirmee' } }),
+              'Commande confirmée, stock réservé ✅')}>✅ Confirmée</button>
+            <button className="btn" onClick={() => act(o,
+              () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'injoignable' } }),
+              'Marquée injoignable.')}>Injoignable</button>
+            <button className="btn danger" onClick={() => act(o,
+              () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'annulee' } }),
+              'Commande annulée.')}>Annuler</button>
+          </div>
+          {scriptFor === o._id && (
+            <div className="script">
+              <strong>Script d'appel (darija)</strong>
+              {darijaScript(o, data.settings).map((line, i) => <div key={i}>{line}</div>)}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Orders({ ctx }) {
+  const { data, user, reload, setError, setNotice } = ctx;
+  const [filter, setFilter] = useState('');
+  const [q, setQ] = useState('');
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({
+    name: '', phone: '', phone2: '', city: '', address: '', landmark: '',
+    source: 'whatsapp', deliveryFee: '', carrier: '', awb: '',
+  });
+  const [lines, setLines] = useState([{ productId: '', qty: 1 }]);
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  const orders = data.orders.filter((o) =>
+    (!filter || o.status === filter) &&
+    (!q || JSON.stringify(o).toLowerCase().includes(q.toLowerCase())));
+
+  async function create(e) {
+    e.preventDefault();
+    try {
+      const items = lines.filter((l) => l.productId).map((l) => ({ productId: l.productId, qty: Number(l.qty) || 1 }));
+      const result = await api('/orders', {
+        method: 'POST',
+        body: {
+          client: { name: form.name, phone: form.phone, phone2: form.phone2, city: form.city, address: form.address, landmark: form.landmark },
+          source: form.source, carrier: form.carrier, awb: form.awb,
+          deliveryFee: form.deliveryFee === '' ? null : Number(form.deliveryFee),
+          items,
+        },
+      });
+      setNotice(`Commande ${result.order.number} créée (${mad(result.order.total)}).` +
+        (result.warnings.length ? ` ⚠ ${result.warnings.join(' · ')}` : ''));
+      setShowForm(false);
+      await reload();
+    } catch (err) { setError(err.message); }
+  }
+
+  return (
+    <div>
+      <div className="spread">
+        <h1>{user.role === 'livreur' ? '🚚 Mes livraisons' : '📦 Commandes'}</h1>
+        {user.role === 'vendeur' && (
+          <button className="btn primary" onClick={() => setShowForm(!showForm)}>+ Nouvelle commande</button>
+        )}
+      </div>
+      {showForm && (
+        <form className="card" onSubmit={create}>
+          <div className="form-grid">
+            <div><label>Nom client *</label><input value={form.name} onChange={set('name')} required /></div>
+            <div><label>Téléphone * (06/07)</label><input value={form.phone} onChange={set('phone')} required placeholder="0612345678" /></div>
+            <div><label>2e téléphone</label><input value={form.phone2} onChange={set('phone2')} /></div>
+            <div><label>Ville *</label><input value={form.city} onChange={set('city')} required placeholder="Nador" /></div>
+            <div><label>Adresse</label><input value={form.address} onChange={set('address')} placeholder="Quartier, rue…" /></div>
+            <div><label>Repère (landmark)</label><input value={form.landmark} onChange={set('landmark')} placeholder="Près du marché" /></div>
+            <div><label>Source</label>
+              <select value={form.source} onChange={set('source')}>
+                {Object.entries(SOURCES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+              </select></div>
+            <div><label>Frais livraison (vide = tarif ville)</label><input type="number" value={form.deliveryFee} onChange={set('deliveryFee')} /></div>
+            <div><label>Transporteur</label>
+              <select value={form.carrier} onChange={set('carrier')}>
+                <option value="">—</option>
+                {(data.settings.carriers || []).map((c) => <option key={c} value={c}>{c}</option>)}
+              </select></div>
+            <div><label>Suivi AWB</label><input value={form.awb} onChange={set('awb')} /></div>
+          </div>
+          <label>Produits (ou scanne le code PRD dans Scanner)</label>
+          {lines.map((line, i) => (
+            <div className="row" key={i}>
+              <select style={{ flex: 3 }} value={line.productId}
+                onChange={(e) => setLines(lines.map((l, j) => j === i ? { ...l, productId: e.target.value } : l))}>
+                <option value="">Choisir un produit…</option>
+                {data.products.map((p) => (
+                  <option key={p._id} value={p._id}>{p.barcode} · {p.name} {p.variant} · {mad(p.price)} (dispo {p.available})</option>
+                ))}
+              </select>
+              <input style={{ flex: 1 }} type="number" min="1" value={line.qty}
+                onChange={(e) => setLines(lines.map((l, j) => j === i ? { ...l, qty: e.target.value } : l))} />
+            </div>
+          ))}
+          <div className="row">
+            <button type="button" className="btn" onClick={() => setLines([...lines, { productId: '', qty: 1 }])}>+ Produit</button>
+            <button className="btn primary big">Créer la commande</button>
+          </div>
+        </form>
+      )}
+      <div className="row">
+        <select style={{ flex: 1 }} value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <option value="">Tous les statuts</option>
+          {Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+        </select>
+        <input style={{ flex: 2 }} placeholder="Chercher: numéro, téléphone, ville, AWB…" value={q} onChange={(e) => setQ(e.target.value)} />
+      </div>
+      {orders.map((o) => <OrderCard key={o._id} ctx={ctx} order={o} />)}
+      {!orders.length && <p className="hint">Aucune commande ici.</p>}
+    </div>
+  );
+}
+
+function OrderDetail({ ctx, order }) {
+  const { data, user, reload, setError, setNotice, setSelected, setPrintTicket } = ctx;
+  const [cash, setCash] = useState(order.total);
+  const [reason, setReason] = useState('fausse_commande');
+  const [reschedule, setReschedule] = useState('');
+  const [history, setHistory] = useState(null);
+  useEffect(() => { setCash(order.total); }, [order._id, order.total]);
+  useEffect(() => {
+    api(`/orders/client-history/${order.client.phone}`).then((d) => setHistory(d.history)).catch(() => {});
+  }, [order.client.phone]);
+
+  async function act(fn, msg) {
+    try { await fn(); setNotice(msg); await reload(); }
+    catch (e) { setError(e.message); }
+  }
+  const nexts = (NEXT[order.status] || []).filter((s) =>
+    user.role === 'vendeur' || ['en_livraison', 'livree', 'refusee'].includes(s));
+
+  return (
+    <div>
+      <button className="btn" onClick={() => setSelected(null)}>← Retour</button>
+      <div className="card">
+        <div className="spread">
+          <h1 style={{ margin: 0 }}>{order.number}</h1>
+          <span className={`badge ${order.status}`}>{STATUS[order.status]}</span>
+        </div>
+        <p>
+          <strong>{order.client.name}</strong> · {order.client.phone}
+          {order.client.phone2 ? ` / ${order.client.phone2}` : ''}<br />
+          {order.client.city} — {order.client.address}
+          {order.client.landmark ? ` (repère: ${order.client.landmark})` : ''}<br />
+          Source: {SOURCES[order.source] || order.source}
+          {order.carrier ? ` · Transporteur: ${order.carrier}` : ''}
+          {order.awb ? ` · AWB: ${order.awb}` : ''}
+        </p>
+        {order.items.map((i, idx) => (
+          <div className="spread" key={idx}><span>{i.name} {i.variant} x{i.qty}</span><span>{mad(i.unitPrice * i.qty)}</span></div>
+        ))}
+        <div className="spread"><span>Livraison</span><span>{mad(order.deliveryFee)}</span></div>
+        <div className="spread"><strong>Total à collecter</strong><strong>{mad(order.total)}</strong></div>
+        {order.cashReceived != null && <div className="ok">Cash reçu: {mad(order.cashReceived)} · commission {mad(order.commission)}</div>}
+        {order.risk && order.risk.reasons.length > 0 && (
+          <div className={`risk ${order.risk.level}`}>Risque {order.risk.level} ({order.risk.score}/100): {order.risk.reasons.join(' · ')}</div>
+        )}
+        {history && (
+          <p className="hint">Historique privé de ce numéro chez vous: {history.delivered} livrée(s), {history.refused} refus, {history.active} active(s).</p>
+        )}
+        <div className="row">
+          <a className="btn" href={`tel:${order.client.phone}`}>📞 Appeler</a>
+          <a className="btn" target="_blank" rel="noreferrer"
+             href={waLink(order.client.phone, whatsappTemplate(order, data.settings))}>WhatsApp</a>
+          <button className="btn" onClick={() => setPrintTicket(<OrderTicket order={order} settings={data.settings} />)}>
+            🖨 Ticket colis
+          </button>
+        </div>
+        <div style={{ textAlign: 'center', marginTop: 10 }}><Barcode value={order.number} height={52} /></div>
+      </div>
+
+      <div className="card">
+        <h2>Actions</h2>
+        {nexts.includes('livree') && (
+          <div className="row">
+            <input style={{ flex: 1 }} type="number" value={cash} onChange={(e) => setCash(e.target.value)} aria-label="Cash reçu" />
+            <button className="btn primary big" onClick={() => act(
+              () => api(`/orders/${order._id}/status`, { method: 'POST', body: { status: 'livree', cashReceived: Number(cash) } }),
+              'Livrée, cash enregistré ✅')}>✅ Livrée — cash reçu</button>
+          </div>
+        )}
+        {nexts.includes('refusee') && (
+          <div className="row">
+            <select style={{ flex: 1 }} value={reason} onChange={(e) => setReason(e.target.value)}>
+              {Object.entries(REFUSALS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+            <button className="btn danger big" onClick={() => act(
+              () => api(`/orders/${order._id}/status`, { method: 'POST', body: { status: 'refusee', refusalReason: reason } }),
+              'Refusée, retour à réceptionner.')}>❌ Refusée</button>
+          </div>
+        )}
+        <div className="row">
+          {nexts.filter((s) => !['livree', 'refusee'].includes(s)).map((s) => (
+            <button key={s} className={`btn big ${s === 'annulee' ? 'danger' : 'primary'}`}
+              onClick={() => act(
+                () => api(`/orders/${order._id}/status`, { method: 'POST', body: { status: s } }),
+                `Statut: ${STATUS[s]}`)}>
+              → {STATUS[s]}
+            </button>
+          ))}
+        </div>
+        {order.status === 'en_livraison' && (
+          <div className="row" style={{ marginTop: 8 }}>
+            <input style={{ flex: 1 }} type="date" value={reschedule} onChange={(e) => setReschedule(e.target.value)} />
+            <button className="btn warn" onClick={() => act(
+              () => api(`/orders/${order._id}/delivery-attempt`, { method: 'POST', body: { rescheduleDate: reschedule || null } }),
+              'Tentative notée, livraison reportée.')}>
+              Client absent — reporter (tentatives: {order.deliveryAttempts})
+            </button>
+          </div>
+        )}
+        {user.role === 'vendeur' && !['livree', 'retour_recue', 'annulee'].includes(order.status) && (
+          <AssignPanel ctx={ctx} order={order} />
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Historique du ticket</h2>
+        <div className="events">
+          {(order.events || []).map((e, i) => (
+            <div key={i}><strong>{e.label}</strong><br />
+              <span className="muted">{new Date(e.at).toLocaleString('fr-MA')}</span></div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AssignPanel({ ctx, order }) {
+  const { data, reload, setError, setNotice } = ctx;
+  const [livreurId, setLivreurId] = useState(order.livreurId || '');
+  const [carrier, setCarrier] = useState(order.carrier || '');
+  const [awb, setAwb] = useState(order.awb || '');
+  async function save() {
+    try {
+      await api(`/orders/${order._id}`, { method: 'PATCH', body: { livreurId: livreurId || null, carrier, awb } });
+      setNotice('Assignation enregistrée.'); await reload();
+    } catch (e) { setError(e.message); }
+  }
+  return (
+    <div style={{ marginTop: 12 }}>
+      <label>Livreur / transporteur / AWB</label>
+      <div className="row">
+        <select style={{ flex: 1 }} value={livreurId} onChange={(e) => setLivreurId(e.target.value)}>
+          <option value="">Livreur: non assigné</option>
+          {data.livreurs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+        </select>
+        <select style={{ flex: 1 }} value={carrier} onChange={(e) => setCarrier(e.target.value)}>
+          <option value="">Transporteur…</option>
+          {(data.settings.carriers || []).map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+        <input style={{ flex: 1 }} placeholder="AWB / suivi" value={awb} onChange={(e) => setAwb(e.target.value)} />
+        <button className="btn" onClick={save}>Enregistrer</button>
+      </div>
+    </div>
+  );
+}
+
+function Products({ ctx }) {
+  const { data, reload, setError, setNotice, setPrintTicket } = ctx;
+  const [form, setForm] = useState({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '' });
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+  async function create(e) {
+    e.preventDefault();
+    try {
+      const d = await api('/products', {
+        method: 'POST',
+        body: { ...form, price: Number(form.price), costPrice: Number(form.costPrice) || 0, stock: Number(form.stock) || 0 },
+      });
+      setNotice(`Produit ${d.product.barcode} créé.`); setForm({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '' });
+      await reload();
+    } catch (err) { setError(err.message); }
+  }
+  async function stock(p, delta) {
+    try { await api(`/products/${p._id}/stock`, { method: 'POST', body: { delta } }); await reload(); }
+    catch (e) { setError(e.message); }
+  }
+  return (
+    <div>
+      <h1>🏷 Produits & codes-barres</h1>
+      <form className="card" onSubmit={create}>
+        <div className="form-grid">
+          <div><label>Nom *</label><input value={form.name} onChange={set('name')} required /></div>
+          <div><label>Variante (taille/couleur)</label><input value={form.variant} onChange={set('variant')} /></div>
+          <div><label>Prix MAD *</label><input type="number" value={form.price} onChange={set('price')} required /></div>
+          <div><label>Coût produit MAD (profit)</label><input type="number" value={form.costPrice} onChange={set('costPrice')} /></div>
+          <div><label>Stock départ</label><input type="number" value={form.stock} onChange={set('stock')} /></div>
+          <div><label>EAN usine (optionnel)</label><input value={form.ean} onChange={set('ean')} /></div>
+        </div>
+        <button className="btn primary big">Créer + générer le code-barres PRD</button>
+      </form>
+      <div className="grid">
+        {data.products.map((p) => (
+          <div className="card" key={p._id} style={{ margin: 0 }}>
+            <div className="spread"><strong>{p.name}</strong>{p.lowStock && <span className="badge refusee">Stock faible</span>}</div>
+            <div className="muted">{p.variant} · {p.barcode}</div>
+            <div style={{ textAlign: 'center' }}><Barcode value={p.barcode} height={44} /></div>
+            <div>Prix {mad(p.price)} · coût {mad(p.costPrice)}</div>
+            <div>Stock {p.stock} · réservé {p.reserved} · <strong>disponible {p.available}</strong></div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <button className="btn" onClick={() => stock(p, 1)}>+1</button>
+              <button className="btn" onClick={() => stock(p, 10)}>+10</button>
+              <button className="btn" onClick={() => stock(p, -1)}>−1</button>
+              <button className="btn" onClick={() => setPrintTicket(<ProductTicket product={p} />)}>🖨 Étiquette</button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {!data.products.length && <p className="hint">Aucun produit. Crée le premier ci-dessus.</p>}
+    </div>
+  );
+}
+
+function Scan({ ctx }) {
+  const { reload, setError, setNotice, setSelected, setView, user } = ctx;
+  const [code, setCode] = useState('');
+  const [result, setResult] = useState(null);
+  const [cameraOn, setCameraOn] = useState(false);
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+
+  const lookup = useCallback(async (raw) => {
+    const c = String(raw || '').trim().toUpperCase();
+    if (!c) return;
+    try {
+      const d = await api(`/scan/${encodeURIComponent(c)}`);
+      setResult(d); setError('');
+    } catch (e) { setResult(null); setError(e.message); }
+  }, [setError]);
+
+  function stopCamera() {
+    if (timerRef.current) clearInterval(timerRef.current);
+    if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
+    streamRef.current = null; setCameraOn(false);
+  }
+  useEffect(() => stopCamera, []);
+
+  async function startCamera() {
+    try {
+      if (!('BarcodeDetector' in window)) {
+        setError('Caméra code-barres non supportée par ce navigateur: tape le code ou utilise un scanner USB.');
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      streamRef.current = stream;
+      setCameraOn(true);
+      requestAnimationFrame(async () => {
+        if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
+        const detector = new window.BarcodeDetector({ formats: ['code_128', 'ean_13', 'qr_code'] });
+        timerRef.current = setInterval(async () => {
+          try {
+            const codes = await detector.detect(videoRef.current);
+            if (codes.length) { stopCamera(); setCode(codes[0].rawValue); lookup(codes[0].rawValue); }
+          } catch { /* keep scanning */ }
+        }, 400);
+      });
+    } catch {
+      setError('Caméra refusée ou indisponible: tape le code manuellement.');
+    }
+  }
+
+  async function stock(delta) {
+    try {
+      await api(`/products/${result.product._id}/stock`, { method: 'POST', body: { delta } });
+      setNotice(`Stock mis à jour (${delta > 0 ? '+' : ''}${delta}).`);
+      await reload(); lookup(result.product.barcode);
+    } catch (e) { setError(e.message); }
+  }
+
+  return (
+    <div>
+      <h1>📷 Scanner un ticket</h1>
+      <p className="hint">PRD-… = produit · WSL-… = commande. Caméra si le navigateur le permet, code tapé ou scanner USB toujours possibles.</p>
+      <div className="card">
+        <div className="row">
+          <input style={{ flex: 3 }} placeholder="PRD-000001 ou WSL-2026-000001" value={code}
+            onChange={(e) => setCode(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && lookup(code)} />
+          <button className="btn primary big" onClick={() => lookup(code)}>Chercher</button>
+          {!cameraOn
+            ? <button className="btn big" onClick={startCamera}>📷 Caméra</button>
+            : <button className="btn warn big" onClick={stopCamera}>Arrêter</button>}
+        </div>
+        {cameraOn && <video ref={videoRef} className="scan" playsInline muted />}
+      </div>
+      {result && result.type === 'product' && (
+        <div className="card">
+          <div className="spread"><strong>{result.product.name}</strong><span className="badge">{result.product.barcode}</span></div>
+          <div className="muted">{result.product.variant} · {mad(result.product.price)}</div>
+          <div>Stock {result.product.stock} · réservé {result.product.reserved} · <strong>disponible {result.product.available}</strong></div>
+          <div style={{ textAlign: 'center' }}><Barcode value={result.product.barcode} /></div>
+          {user.role === 'vendeur' && (
+            <div className="row">
+              <button className="btn primary" onClick={() => stock(1)}>Stock +1</button>
+              <button className="btn" onClick={() => stock(10)}>+10</button>
+              <button className="btn" onClick={() => stock(-1)}>−1</button>
+            </div>
+          )}
+        </div>
+      )}
+      {result && result.type === 'order' && (
+        <div className="card">
+          <div className="spread"><strong>{result.order.number}</strong>
+            <span className={`badge ${result.order.status}`}>{STATUS[result.order.status]}</span></div>
+          <div>{result.order.client.name} · {result.order.client.city} · <strong>{mad(result.order.total)}</strong></div>
+          <button className="btn primary big" style={{ marginTop: 8 }}
+            onClick={() => { setSelected(result.order._id); setView('commandes'); }}>
+            Ouvrir la commande (actions selon le statut)
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Cash({ ctx }) {
+  const { data, user, reload, setError, setNotice } = ctx;
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [report, setReport] = useState(data.cash);
+  useEffect(() => { setReport(data.cash); }, [data.cash]);
+  async function load(d) {
+    try { setReport(await api(`/cash/today?date=${d}`)); } catch (e) { setError(e.message); }
+  }
+  async function confirm() {
+    try {
+      await api('/cash/confirm', { method: 'POST', body: { date } });
+      setNotice('Cash confirmé par le vendeur ✅'); await load(date); await reload();
+    } catch (e) { setError(e.message); }
+  }
+  if (!report) return <p>Chargement…</p>;
+  const shareText = `Rapport cash Wassel COD ${report.date}\nLivrées: ${report.deliveredCount}\n` +
+    `Collecté: ${report.collected} MAD\nCommission livreur: ${report.commission} MAD\n` +
+    `À remettre au vendeur: ${report.toReturn} MAD\nRefusées/retours: ${report.returnsToBringBack}`;
+  return (
+    <div>
+      <h1>💵 Cash de fin de journée</h1>
+      <div className="row">
+        <input style={{ flex: 1 }} type="date" value={date}
+          onChange={(e) => { setDate(e.target.value); load(e.target.value); }} />
+      </div>
+      <div className="stats-grid">
+        <div className="stat"><div className="v">{report.deliveredCount}</div><div className="l">Livrées</div></div>
+        <div className="stat"><div className="v">{mad(report.collected)}</div><div className="l">Cash collecté</div></div>
+        <div className="stat"><div className="v">{mad(report.commission)}</div><div className="l">Commission livreur</div></div>
+        <div className="stat"><div className="v">{mad(report.toReturn)}</div><div className="l">À remettre au vendeur</div></div>
+        <div className="stat"><div className="v">{report.returnsToBringBack}</div><div className="l">Retours à rapporter</div></div>
+      </div>
+      <p className="hint">Formule: à remettre = collecté − commission. Exemple recette: 418 − 40 = 378 MAD.</p>
+      {report.confirmation
+        ? <div className="ok">✅ Cash confirmé le {new Date(report.confirmation.confirmedAt).toLocaleString('fr-MA')}</div>
+        : user.role === 'vendeur' && <button className="btn primary big" onClick={confirm}>Confirmer le cash reçu</button>}
+      <div className="row" style={{ marginTop: 10 }}>
+        <a className="btn" target="_blank" rel="noreferrer"
+           href={`https://wa.me/?text=${encodeURIComponent(shareText)}`}>Partager le rapport sur WhatsApp</a>
+      </div>
+      <h2>Commandes livrées ce jour</h2>
+      {(report.orders || []).map((o) => (
+        <div className="card" key={o._id}>
+          <div className="spread"><strong>{o.number}</strong><span>{mad(o.cashReceived)}</span></div>
+          <div className="muted">{o.client.name} · {o.client.city} · commission {mad(o.commission)}</div>
+        </div>
+      ))}
+      {!(report.orders || []).length && <p className="hint">Aucune livraison ce jour.</p>}
+    </div>
+  );
+}
+
+function Stats({ ctx }) {
+  const s = ctx.data.stats;
+  if (!s) return <p>Chargement…</p>;
+  const p = s.profit;
+  return (
+    <div>
+      <h1>📊 Statistiques & profit réel</h1>
+      <div className="stats-grid">
+        <div className="stat"><div className="v">{mad(p.netProfit)}</div><div className="l">Profit net estimé</div></div>
+        <div className="stat"><div className="v">{mad(p.collected)}</div><div className="l">Encaissé</div></div>
+        <div className="stat"><div className="v">{p.deliveryRate}%</div><div className="l">Taux de livraison</div></div>
+        <div className="stat"><div className="v">{p.refusalRate}%</div><div className="l">Taux de refus</div></div>
+        <div className="stat"><div className="v">{mad(p.costPerCollectedOrder)}</div><div className="l">Coût par commande encaissée</div></div>
+      </div>
+      <div className="card">
+        <h2>Détail du profit</h2>
+        <div className="spread"><span>Encaissé</span><span>{mad(p.collected)}</span></div>
+        <div className="spread"><span>− Coût produits livrés</span><span>{mad(p.productCost)}</span></div>
+        <div className="spread"><span>− Publicité ({p.ordersCount} commandes)</span><span>{mad(p.adCost)}</span></div>
+        <div className="spread"><span>− Frais de retour ({p.refusedCount})</span><span>{mad(p.returnFees)}</span></div>
+        <div className="spread"><span>− Commission COD / transporteur</span><span>{mad(p.codFees)}</span></div>
+        <div className="spread"><span>− Commission livreur</span><span>{mad(p.commission)}</span></div>
+        <div className="spread"><strong>= Profit net</strong><strong>{mad(p.netProfit)}</strong></div>
+      </div>
+      <div className="card">
+        <h2>Par statut</h2>
+        {Object.entries(s.byStatus).map(([k, v]) => (
+          <div className="spread" key={k}><span className={`badge ${k}`}>{STATUS[k] || k}</span><span>{v}</span></div>
+        ))}
+        <h2>Par source</h2>
+        {Object.entries(s.bySource).map(([k, v]) => (
+          <div className="spread" key={k}><span>{SOURCES[k] || k}</span><span>{v}</span></div>
+        ))}
+        <h2>Meilleurs produits (livrés)</h2>
+        {s.bestProducts.map((b) => (
+          <div className="spread" key={b.name}><span>{b.name}</span><span>x{b.qty}</span></div>
+        ))}
+        {!s.bestProducts.length && <p className="hint">Pas encore de livraison.</p>}
+      </div>
+    </div>
+  );
+}
+
+function SettingsView({ ctx }) {
+  const { data, reload, setError, setNotice } = ctx;
+  const s = data.settings || {};
+  const [form, setForm] = useState(null);
+  const [livreur, setLivreur] = useState({ name: '', email: '', phone: '', password: '', commissionPerDelivery: 20 });
+  const [importReport, setImportReport] = useState(null);
+  useEffect(() => {
+    setForm({
+      shopName: s.shopName || '', shopPhone: s.shopPhone || '',
+      commissionPerDelivery: s.commissionPerDelivery ?? 20,
+      adCostPerOrder: s.adCostPerOrder ?? 0, returnFee: s.returnFee ?? 25,
+      codFeePercent: s.codFeePercent ?? 0, lowStockThreshold: s.lowStockThreshold ?? 5,
+      cityFeesText: (s.cityFees || []).map((c) => `${c.city}:${c.fee}`).join('\n'),
+      carriersText: (s.carriers || []).join('\n'),
+    });
+  }, [data.settings]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!form) return <p>Chargement…</p>;
+  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+
+  async function save(e) {
+    e.preventDefault();
+    try {
+      await api('/settings', {
+        method: 'PUT',
+        body: {
+          shopName: form.shopName, shopPhone: form.shopPhone,
+          commissionPerDelivery: Number(form.commissionPerDelivery),
+          adCostPerOrder: Number(form.adCostPerOrder), returnFee: Number(form.returnFee),
+          codFeePercent: Number(form.codFeePercent), lowStockThreshold: Number(form.lowStockThreshold),
+          cityFees: form.cityFeesText.split('\n').filter(Boolean).map((line) => {
+            const [city, fee] = line.split(':');
+            return { city: (city || '').trim(), fee: Number(fee) || 0 };
+          }),
+          carriers: form.carriersText.split('\n').map((c) => c.trim()).filter(Boolean),
+        },
+      });
+      setNotice('Réglages enregistrés ✅'); await reload();
+    } catch (err) { setError(err.message); }
+  }
+
+  async function createLivreur(e) {
+    e.preventDefault();
+    try {
+      await api('/auth/livreurs', { method: 'POST', body: { ...livreur, commissionPerDelivery: Number(livreur.commissionPerDelivery) } });
+      setNotice(`Livreur ${livreur.name} créé.`); setLivreur({ name: '', email: '', phone: '', password: '', commissionPerDelivery: 20 });
+      await reload();
+    } catch (err) { setError(err.message); }
+  }
+
+  async function importCsv(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const csv = await file.text();
+      const report = await api('/orders/import-csv', { method: 'POST', body: { csv } });
+      setImportReport(report);
+      setNotice(`Import CSV: ${report.added} ajoutées, ${report.skipped.length} doublons ignorés, ${report.errors.length} erreurs.`);
+      await reload();
+    } catch (err) { setError(err.message); }
+  }
+
+  return (
+    <div>
+      <h1>⚙ Réglages</h1>
+      <form className="card" onSubmit={save}>
+        <div className="form-grid">
+          <div><label>Nom de la boutique (ticket)</label><input value={form.shopName} onChange={set('shopName')} /></div>
+          <div><label>Téléphone boutique (ticket)</label><input value={form.shopPhone} onChange={set('shopPhone')} /></div>
+          <div><label>Commission livreur / livraison MAD</label><input type="number" value={form.commissionPerDelivery} onChange={set('commissionPerDelivery')} /></div>
+          <div><label>Coût pub / commande MAD</label><input type="number" value={form.adCostPerOrder} onChange={set('adCostPerOrder')} /></div>
+          <div><label>Frais de retour MAD</label><input type="number" value={form.returnFee} onChange={set('returnFee')} /></div>
+          <div><label>Commission COD transporteur %</label><input type="number" step="0.1" value={form.codFeePercent} onChange={set('codFeePercent')} /></div>
+          <div><label>Alerte stock faible ≤</label><input type="number" value={form.lowStockThreshold} onChange={set('lowStockThreshold')} /></div>
+        </div>
+        <label>Frais de livraison par ville (une par ligne, Ville:prix)</label>
+        <textarea rows="4" value={form.cityFeesText} onChange={set('cityFeesText')} placeholder={'Nador:20\nCasablanca:29'} />
+        <label>Transporteurs (un par ligne)</label>
+        <textarea rows="4" value={form.carriersText} onChange={set('carriersText')} />
+        <button className="btn primary big">Enregistrer</button>
+      </form>
+
+      <div className="card">
+        <h2>Mes livreurs</h2>
+        {data.livreurs.map((l) => (
+          <div className="spread" key={l.id}><span>{l.name} · {l.email}</span><span>{mad(l.commissionPerDelivery)}/livraison</span></div>
+        ))}
+        {!data.livreurs.length && <p className="hint">Aucun livreur. Crée son compte:</p>}
+        <form onSubmit={createLivreur}>
+          <div className="form-grid">
+            <div><label>Nom</label><input value={livreur.name} onChange={(e) => setLivreur({ ...livreur, name: e.target.value })} required /></div>
+            <div><label>Email</label><input type="email" value={livreur.email} onChange={(e) => setLivreur({ ...livreur, email: e.target.value })} required /></div>
+            <div><label>Téléphone</label><input value={livreur.phone} onChange={(e) => setLivreur({ ...livreur, phone: e.target.value })} /></div>
+            <div><label>Mot de passe</label><input value={livreur.password} onChange={(e) => setLivreur({ ...livreur, password: e.target.value })} required /></div>
+            <div><label>Commission MAD</label><input type="number" value={livreur.commissionPerDelivery} onChange={(e) => setLivreur({ ...livreur, commissionPerDelivery: e.target.value })} /></div>
+          </div>
+          <button className="btn primary">Créer le livreur</button>
+        </form>
+      </div>
+
+      <div className="card">
+        <h2>Données CSV</h2>
+        <p className="hint">
+          Import commandes, colonnes: <code>clientName,phone,phone2,city,address,landmark,source,productCode,qty,deliveryFee,carrier,awb</code>.
+          Les doublons actifs (même téléphone) sont ignorés et rapportés.
+        </p>
+        <div className="row">
+          <input style={{ flex: 2 }} type="file" accept=".csv,text/csv" onChange={importCsv} />
+          <button className="btn" onClick={() => downloadCsv().catch((e) => setError(e.message))}>⬇ Exporter les commandes CSV</button>
+        </div>
+        {importReport && (
+          <div>
+            <div className="ok">Ajoutées: {importReport.added}</div>
+            {importReport.skipped.map((x, i) => <div className="alert" key={i}>Ligne {x.line}: {x.reason}</div>)}
+            {importReport.errors.map((x, i) => <div className="error" key={i}>Ligne {x.line}: {x.error}</div>)}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

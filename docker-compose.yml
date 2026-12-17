@@ -1,0 +1,10 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: wassel-cod-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - wassel-cod-data:/data/db
+volumes:
+  wassel-cod-data:
