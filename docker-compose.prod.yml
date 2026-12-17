@@ -4,6 +4,9 @@ services:
   mongo:
     image: mongo:7
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?set in .env.prod}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set in .env.prod}
@@ -11,14 +14,20 @@ services:
       - wassel-mongo-data:/data/db
     # No published port: Mongo is reachable only inside the compose network.
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
-      interval: 30s
+      # Authenticated ping: an unauthenticated ping can succeed while auth
+      # is broken, which would let the backend start against a dead login.
+      test: ["CMD-SHELL", "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"db.adminCommand('ping')\""]
+      interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 6
+      start_period: 20s
 
   backend:
     build: ./backend
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     environment:
       NODE_ENV: production
       PORT: 4000
@@ -30,11 +39,20 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     # No published port: Caddy is the only public entry point.
 
   web:
     build: ./frontend
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     environment:
       DOMAIN: ${DOMAIN:?set in .env.prod}
     ports:
@@ -44,7 +62,8 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   wassel-mongo-data:

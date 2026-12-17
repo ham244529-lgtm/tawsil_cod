@@ -4,6 +4,12 @@
 # DOMAIN=localhost (self-signed) — camera will still need a real domain.
 {$DOMAIN:localhost} {
 	encode gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
 	handle /api/* {
 		reverse_proxy backend:4000
 	}
