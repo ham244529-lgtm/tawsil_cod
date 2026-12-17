@@ -1,0 +1,25 @@
+# Wassel COD — FREE ONLINE TEST ONLY (fake data, never real sellers/clients).
+# Render free web service + MongoDB Atlas Free. Backend sleeps after
+# 15 min idle; Atlas Free has no regular backups. See
+# docs/phase-1-5/DEPLOYMENT_RUNBOOK.md before using.
+services:
+  - type: web
+    name: wassel-cod-test
+    runtime: node
+    plan: free
+    buildCommand: cd frontend && npm ci && npm run build && cd ../backend && npm ci --omit=dev
+    startCommand: cd backend && node src/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      # Paste the Atlas connection string in the Render dashboard.
+      # Never commit a real MONGO_URI.
+      - key: MONGO_URI
+        sync: false

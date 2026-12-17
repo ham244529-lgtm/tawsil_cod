@@ -44,6 +44,20 @@ app.use('/api/orders', require('./routes/orders'));
 app.use('/api/finance', require('./routes/finance'));
 app.use('/api', require('./routes/misc')); // /scan/:code /cash/* /settings /stats/summary
 
+// Single-service deployment (e.g. Render free test): if the frontend build
+// exists next to the backend, serve it same-origin so /api works without
+// CORS. In Docker/Caddy and local dev the dist folder is absent or unused.
+const fs = require('fs');
+const path = require('path');
+const distDir = path.join(__dirname, '..', '..', 'frontend', 'dist');
+if (fs.existsSync(path.join(distDir, 'index.html'))) {
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    return res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
 app.use((req, res) => res.status(404).json({ error: 'Route introuvable.' }));
 app.use(errorHandler);
 
