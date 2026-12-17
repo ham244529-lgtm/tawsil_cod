@@ -16,6 +16,15 @@ const LIVREUR_EMAIL = process.env.SEED_LIVREUR_EMAIL || 'livreur@wassel.ma';
 const PASSWORD = process.env.SEED_PASSWORD || 'demo1234';
 
 async function main() {
+  // Demo accounts must never land in a real deployment by accident (audit S8).
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEED !== '1') {
+    console.error('[seed] Refusé en production. Mets ALLOW_DEMO_SEED=1 et un SEED_PASSWORD fort si tu sais ce que tu fais.');
+    process.exit(1);
+  }
+  if (process.env.NODE_ENV === 'production' && (!process.env.SEED_PASSWORD || process.env.SEED_PASSWORD.length < 12)) {
+    console.error('[seed] SEED_PASSWORD fort (12+ caractères) requis en production.');
+    process.exit(1);
+  }
   await connectDb(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/wassel_cod');
   const force = process.argv.includes('--force');
   let vendeur = await User.findOne({ email: VENDEUR_EMAIL });
@@ -111,9 +120,9 @@ async function main() {
   }
   await Counter.create({ key: `${vendeur._id}:order`, seq: 5 });
 
-  console.log('[seed] Démo créée:');
-  console.log(`  Vendeur: ${VENDEUR_EMAIL} / ${PASSWORD}`);
-  console.log(`  Livreur: ${LIVREUR_EMAIL} / ${PASSWORD}`);
+  console.log('[seed] Démo créée (mot de passe = SEED_PASSWORD de ton .env, non affiché):');
+  console.log(`  Vendeur: ${VENDEUR_EMAIL}`);
+  console.log(`  Livreur: ${LIVREUR_EMAIL}`);
   console.log('  5 produits PRD-000001..5, 5 commandes WSL-…-000001..5 (dont 1 livrée 249 MAD)');
   await mongoose.disconnect();
 }

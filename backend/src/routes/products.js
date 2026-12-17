@@ -4,6 +4,7 @@ const { Product, Order, Settings, nextSeq } = require('../models');
 const { requireAuth, requireRole, sellerIdOf } = require('../middleware/auth');
 const { wrap } = require('../utils/http');
 const { DomainError } = require('../utils/domain');
+const v = require('../utils/validate');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -19,48 +20,83 @@ async function decorate(products, sellerId) {
   });
 }
 
+function productInput(b, { partial = false } = {}) {
+  const out = {};
+  const req = (field) => !partial && b[field] == null;
+  if (b.name != null || req('name')) out.name = v.str(b.name, { field: 'Nom', required: true, max: 160 });
+  if (b.variant != null) out.variant = v.str(b.variant, { field: 'Variante', max: 80 });
+  if (b.ean != null) out.ean = v.str(b.ean, { field: 'EAN', max: 32 });
+  if (b.photoUrl != null) {
+    out.photoUrl = v.str(b.photoUrl, { field: 'Photo', max: 500 });
+    if (out.photoUrl && !/^https?:\/\//i.test(out.photoUrl)) {
+      throw new DomainError(400, 'Photo: URL http(s) uniquement.');
+    }
+  }
+  if (b.price != null || req('price')) out.price = v.num(b.price, { field: 'Prix', required: true });
+  if (b.costPrice != null) out.costPrice = v.num(b.costPrice, { field: 'Coût produit' });
+  if (b.stock != null) out.stock = v.int(b.stock, { field: 'Stock', max: 1_000_000 });
+  return out;
+}
+
 router.get('/', wrap(async (req, res) => {
-  const products = await Product.find({ sellerId: sellerIdOf(req) }).sort({ createdAt: -1 });
+  const products = await Product.find({ sellerId: sellerIdOf(req) }).sort({ createdAt: -1 }).limit(1000);
   res.json({ products: await decorate(products, sellerIdOf(req)) });
 }));
 
 router.post('/', requireRole('vendeur'), wrap(async (req, res) => {
-  const { name, variant, price, costPrice, stock, ean, photoUrl } = req.body || {};
-  if (!name || price == null) throw new DomainError(400, 'Nom et prix requis.');
+  const input = productInput(req.body || {});
   const seq = await nextSeq(req.user.id, 'product');
   const product = await Product.create({
-    sellerId: req.user.id, name, variant: variant || '',
-    price: Number(price), costPrice: Number(costPrice) || 0,
-    stock: Number(stock) || 0, ean: ean || '', photoUrl: photoUrl || '',
+    sellerId: req.user.id,
+    variant: '', costPrice: 0, stock: 0, ean: '', photoUrl: '',
+    ...input,
     barcode: `PRD-${String(seq).padStart(6, '0')}`, // barcode = ID only
   });
   res.status(201).json({ product: (await decorate([product], req.user.id))[0] });
 }));
 
 router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
-  const product = await Product.findOne({ _id: req.params.id, sellerId: req.user.id });
+  const id = v.objectId(req.params.id, 'Produit');
+  const input = productInput(req.body || {}, { partial: true });
+  if (input.stock != null) {
+    // Never let stock drop below what confirmed orders have reserved.
+    const current = await Product.findOne({ _id: id, sellerId: req.user.id }).select('reserved');
+    if (!current) throw new DomainError(404, 'Produit introuvable.');
+    if (input.stock < current.reserved) {
+      throw new DomainError(400, `Stock inférieur au réservé (${current.reserved}).`);
+    }
+  }
+  const product = await Product.findOneAndUpdate(
+    { _id: id, sellerId: req.user.id }, { $set: input }, { new: true, runValidators: true }
+  );
   if (!product) throw new DomainError(404, 'Produit introuvable.');
-  for (const f of ['name', 'variant', 'ean', 'photoUrl']) if (req.body[f] != null) product[f] = req.body[f];
-  for (const f of ['price', 'costPrice', 'stock']) if (req.body[f] != null) product[f] = Number(req.body[f]);
-  await product.save();
   res.json({ product: (await decorate([product], req.user.id))[0] });
 }));
 
-/** Stock movement after scanning a PRD ticket: { delta: +10 } or { delta: -1 }. */
+/** Stock movement after scanning a PRD ticket: { delta: +10 } or { delta: -1 }.
+ *  Atomic conditional increment: stock can never go negative or below reserved. */
 router.post('/:id/stock', requireRole('vendeur'), wrap(async (req, res) => {
-  const delta = Number(req.body && req.body.delta);
+  const id = v.objectId(req.params.id, 'Produit');
+  const delta = v.int(req.body && req.body.delta, { field: 'delta', min: -1_000_000, max: 1_000_000, required: true });
   if (!delta) throw new DomainError(400, 'delta requis (ex: 10 ou -1).');
-  const product = await Product.findOne({ _id: req.params.id, sellerId: req.user.id });
-  if (!product) throw new DomainError(404, 'Produit introuvable.');
-  product.stock = Math.max(0, product.stock + delta);
-  await product.save();
+  const filter = { _id: id, sellerId: req.user.id };
+  if (delta < 0) filter.$expr = { $gte: [{ $subtract: ['$stock', '$reserved'] }, -delta] };
+  const product = await Product.findOneAndUpdate(
+    filter, { $inc: { stock: delta } }, { new: true }
+  );
+  if (!product) {
+    const exists = await Product.exists({ _id: id, sellerId: req.user.id });
+    if (!exists) throw new DomainError(404, 'Produit introuvable.');
+    throw new DomainError(400, 'Stock disponible insuffisant pour ce retrait.');
+  }
   res.json({ product: (await decorate([product], req.user.id))[0] });
 }));
 
 router.delete('/:id', requireRole('vendeur'), wrap(async (req, res) => {
-  const used = await Order.exists({ sellerId: req.user.id, 'items.productId': req.params.id });
+  const id = v.objectId(req.params.id, 'Produit');
+  const used = await Order.exists({ sellerId: req.user.id, 'items.productId': id });
   if (used) throw new DomainError(409, 'Produit présent dans des commandes: suppression impossible.');
-  const deleted = await Product.findOneAndDelete({ _id: req.params.id, sellerId: req.user.id });
+  const deleted = await Product.findOneAndDelete({ _id: id, sellerId: req.user.id });
   if (!deleted) throw new DomainError(404, 'Produit introuvable.');
   res.json({ ok: true });
 }));

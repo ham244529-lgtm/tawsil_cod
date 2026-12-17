@@ -5,31 +5,52 @@ const { User, Settings } = require('../models');
 const { signToken, requireAuth, requireRole } = require('../middleware/auth');
 const { wrap, publicUser } = require('../utils/http');
 const { DomainError } = require('../utils/domain');
+const v = require('../utils/validate');
+const { rateLimit } = require('../utils/rateLimit');
 
 const router = express.Router();
 
+// Credential-stuffing brake: per IP+email for login, per IP for register.
+const loginLimit = rateLimit({
+  windowMs: 15 * 60 * 1000, max: 20,
+  keyFn: (req) => `${req.ip || 'unknown'}:${String((req.body && req.body.email) || '').toLowerCase()}`,
+});
+const registerLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 20 });
+
+// Compared against when the email is unknown, so login timing does not
+// reveal whether an account exists.
+const DUMMY_HASH = bcrypt.hashSync('wassel-dummy-password-for-timing', 10);
+
 /** Register a vendeur (seller). Livreurs are created by their vendeur. */
-router.post('/register', wrap(async (req, res) => {
-  const { name, email, phone, password, shopName } = req.body || {};
-  if (!name || !email || !password || String(password).length < 6) {
-    throw new DomainError(400, 'Nom, email et mot de passe (6+ caractères) requis.');
-  }
-  const exists = await User.findOne({ email: String(email).toLowerCase() });
+router.post('/register', registerLimit, wrap(async (req, res) => {
+  const b = req.body || {};
+  const name = v.str(b.name, { field: 'Nom', required: true, max: 120 });
+  const email = v.email(b.email);
+  const phone = v.str(b.phone, { field: 'Téléphone', max: 20 });
+  const shopName = v.str(b.shopName, { field: 'Nom de la boutique', max: 120 });
+  const password = v.password(b.password);
+  const exists = await User.findOne({ email });
   if (exists) throw new DomainError(409, 'Un compte existe déjà avec cet email.');
   const user = await User.create({
-    name, email, phone: phone || '', role: 'vendeur',
-    passwordHash: await bcrypt.hash(String(password), 10),
+    name, email, phone, role: 'vendeur',
+    passwordHash: await bcrypt.hash(password, 10),
   });
-  await Settings.create({ sellerId: user._id, shopName: shopName || name, shopPhone: phone || '' });
+  try {
+    await Settings.create({ sellerId: user._id, shopName: shopName || name, shopPhone: phone });
+  } catch (err) {
+    await User.deleteOne({ _id: user._id }); // no orphan account without settings
+    throw err;
+  }
   res.status(201).json({ token: signToken(user), user: publicUser(user) });
 }));
 
-router.post('/login', wrap(async (req, res) => {
-  const { email, password } = req.body || {};
-  const user = await User.findOne({ email: String(email || '').toLowerCase() });
-  if (!user || !(await bcrypt.compare(String(password || ''), user.passwordHash))) {
-    throw new DomainError(401, 'Email ou mot de passe incorrect.');
-  }
+router.post('/login', loginLimit, wrap(async (req, res) => {
+  const b = req.body || {};
+  const email = typeof b.email === 'string' ? b.email.trim().toLowerCase() : '';
+  const password = typeof b.password === 'string' ? b.password : '';
+  const user = email ? await User.findOne({ email }) : null;
+  const ok = await bcrypt.compare(password, user ? user.passwordHash : DUMMY_HASH);
+  if (!user || !ok) throw new DomainError(401, 'Email ou mot de passe incorrect.');
   res.json({ token: signToken(user), user: publicUser(user) });
 }));
 
@@ -41,14 +62,20 @@ router.get('/me', requireAuth, wrap(async (req, res) => {
 
 /** Vendeur creates a livreur account attached to his shop. */
 router.post('/livreurs', requireAuth, requireRole('vendeur'), wrap(async (req, res) => {
-  const { name, email, phone, password, commissionPerDelivery } = req.body || {};
-  if (!name || !email || !password) throw new DomainError(400, 'Nom, email et mot de passe requis.');
-  const exists = await User.findOne({ email: String(email).toLowerCase() });
+  const b = req.body || {};
+  const name = v.str(b.name, { field: 'Nom', required: true, max: 120 });
+  const email = v.email(b.email);
+  const phone = v.str(b.phone, { field: 'Téléphone', max: 20 });
+  const password = v.password(b.password);
+  const commissionPerDelivery = v.num(b.commissionPerDelivery, {
+    field: 'Commission', min: 0, max: 100000, fallback: 20,
+  });
+  const exists = await User.findOne({ email });
   if (exists) throw new DomainError(409, 'Un compte existe déjà avec cet email.');
   const livreur = await User.create({
-    name, email, phone: phone || '', role: 'livreur', sellerId: req.user.id,
-    commissionPerDelivery: commissionPerDelivery ?? 20,
-    passwordHash: await bcrypt.hash(String(password), 10),
+    name, email, phone, role: 'livreur', sellerId: req.user.id,
+    commissionPerDelivery,
+    passwordHash: await bcrypt.hash(password, 10),
   });
   res.status(201).json({ user: publicUser(livreur) });
 }));

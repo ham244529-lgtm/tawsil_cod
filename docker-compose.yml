@@ -3,7 +3,7 @@ services:
     image: mongo:7
     container_name: wassel-cod-mongo
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"  # local only; never expose Mongo unauthenticated
     volumes:
       - wassel-cod-data:/data/db
 volumes:

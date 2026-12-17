@@ -51,7 +51,7 @@ wassel-cod-app/
 │   │   ├── middleware/ JWT + rôles vendeur/livreur
 │   │   ├── utils/      domain.js = règles pures testées (statuts, cash, risque, profit, CSV)
 │   │   └── seed.js     démo: 1 vendeur, 1 livreur, 5 produits, 5 commandes
-│   └── tests/          node:test — cash 418−40=378, doublon 409, risque, profit
+│   └── tests/          node:test — unitaire (domaine/validation) + intégration API sur vrai MongoDB
 ├── frontend/           React + Vite, mobile-first, français + darija
 │   └── src/            App.jsx (vues), Tickets.jsx (impression), Barcode.jsx (Code 128)
 ├── docs/               cahier des charges, backlog Jira, recherche vendeurs Maroc
@@ -94,12 +94,42 @@ puis ouvrir **Cash**: 249 + 269 = 518 collectés, 40 de commission,
 
 Recréer la démo: `cd backend && npm run seed -- --force`
 
+## Variables d'environnement (backend/.env)
+
+| Variable | Rôle |
+|---|---|
+| `NODE_ENV` | `development` / `production` (production = garde-fous stricts) |
+| `PORT` | port API (défaut 4000) |
+| `MONGO_URI` | connexion MongoDB — **obligatoire en production** |
+| `JWT_SECRET` | secret de signature — **32+ caractères aléatoires en production**, sinon le serveur refuse de démarrer (`openssl rand -hex 32`) |
+| `JWT_EXPIRES_IN` | durée du token (défaut `7d`) |
+| `CORS_ORIGIN` | origines navigateur autorisées, séparées par des virgules (défaut: localhost:5173) |
+| `TRUST_PROXY` | `1` uniquement derrière un reverse proxy de confiance |
+| `SEED_*` | comptes démo du seed (local uniquement; le seed refuse la production sauf `ALLOW_DEMO_SEED=1` + mot de passe fort) |
+
+> ⚠️ **Migration base existante**: les codes `PRD-…`/`WSL-…` sont uniques
+> **par vendeur** (index composés `sellerId+barcode`, `sellerId+number`).
+> Si ta base a été créée avec l'ancienne version, supprime les anciens index
+> uniques globaux sur `products.barcode` et `orders.number`
+> (`db.products.dropIndex('barcode_1')`, `db.orders.dropIndex('number_1')`),
+> sinon un 2e vendeur ne pourra pas créer son premier produit/commande.
+
 ## Tests
 
 ```bash
 cd backend
-npm test     # node:test — statuts/doublon 409, cash 418−40=378, risque, profit, CSV
+npm test              # unitaire + intégration (vrai MongoDB éphémère)
+npm run test:unit     # domaine pur + validation
+npm run test:integration  # API complète: auth, RBAC, cash 518/40/478,
+                          # double scan concurrent, retour stock une fois,
+                          # CSV importé 2 fois = 0 doublon, seed
+npm run check         # vérification syntaxe de tout le backend
+cd ../frontend && npm run build   # build production
 ```
+
+L'intégration télécharge un binaire MongoDB au premier lancement
+(`mongodb-memory-server`, mis en cache ensuite); sans réseau, ces tests
+sont marqués *skipped* avec la raison, jamais simulés.
 
 ## API (résumé)
 
@@ -119,13 +149,38 @@ GET/PUT /api/settings · GET /api/stats/summary
 
 ## Sécurité
 
+Détail complet: [docs/SECURITY.md](docs/SECURITY.md) (dont les notes
+pratiques loi 09-08 / CNDP sur les données clients).
+
 - Aucun secret dans le dépôt: `backend/.env` est ignoré par git,
-  seul `.env.example` est versionné. Change `JWT_SECRET` et les mots de
-  passe démo avant tout usage réel.
-- Un livreur ne voit que ses commandes; l'historique client reste privé
-  dans la boutique du vendeur.
-- En production: HTTPS obligatoire (caméra de scan), MongoDB Atlas ou
-  serveur sécurisé, sauvegardes.
+  seul `.env.example` est versionné. En production le serveur refuse de
+  démarrer sans `MONGO_URI` et sans `JWT_SECRET` fort.
+- Mots de passe bcrypt, JWT HS256 expirant, compte supprimé = token refusé,
+  limite de tentatives de connexion, CORS par liste blanche, en-têtes de
+  sécurité, validation stricte de toutes les entrées.
+- Un livreur ne voit que ses commandes (assignées ou préparées non
+  assignées); l'historique client et les marges restent privés au vendeur.
+- Double scan / double clic simultanés: un seul gagne (mise à jour
+  conditionnelle atomique), l'autre reçoit **409** — cash et stock ne
+  doublent jamais.
+
+## Déploiement (checklist)
+
+1. MongoDB managé (Atlas) ou serveur avec authentification + sauvegardes;
+   ne jamais exposer Mongo sans auth (le `docker-compose.yml` local écoute
+   sur `127.0.0.1` uniquement).
+2. `NODE_ENV=production`, `MONGO_URI`, `JWT_SECRET` fort, `CORS_ORIGIN`
+   = ton domaine exact, `TRUST_PROXY=1` si reverse proxy.
+3. **HTTPS obligatoire**: la caméra de scan (`getUserMedia`) ne fonctionne
+   qu'en contexte sécurisé; sert le frontend buildé (`frontend/dist`)
+   derrière le même domaine que `/api` (reverse proxy) pour éviter CORS.
+4. Ne pas lancer le seed démo en production; créer le vrai compte vendeur
+   via l'inscription, puis les livreurs depuis l'app.
+5. Journaux: le serveur loggue les erreurs 500 (méthode, URL, message)
+   sans stack ni secret côté client — branche un collecteur (ex. journald,
+   PM2, hébergeur) et surveille les 500 + les pics de 401/429.
+6. Vérifier après déploiement: inscription, création produit/commande,
+   scan, livraison, rapport cash, import CSV.
 
 ## Limites connues / suite
 
@@ -133,5 +188,11 @@ GET/PUT /api/settings · GET /api/stats/summary
   Business API: transporteur/AWB manuels, liens `wa.me` pré-remplis.
 - Pas de file hors-ligne pour le livreur (V2), pas de paiement en ligne
   (le COD d'abord), pas d'app native (web mobile-first).
+- Listes plafonnées (500 commandes affichées, 2000 en export CSV): ajouter
+  une vraie pagination quand une boutique dépasse ces volumes.
+- Limite de connexion en mémoire: correcte pour une seule instance;
+  passer à Redis/proxy si plusieurs instances.
+- Caméra et imprimante thermique à vérifier sur le téléphone/imprimante
+  réels (le code tapé et le scanner USB fonctionnent toujours).
 - Voir `docs/` pour le cahier des charges, le backlog (46 tickets) et la
   recherche sur les besoins des vendeurs COD marocains.

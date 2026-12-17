@@ -95,3 +95,39 @@ test('csv: round-trip with quoted commas', () => {
   assert.equal(rows[0].clientName, 'Yassine, B.');
   assert.equal(rows[0].phone, '0600000001');
 });
+
+test('cash: mission scenario 269 + 249 = 518, commission 40, net 478', () => {
+  const r = cashReport([
+    { status: 'livree', cashReceived: 269 },
+    { status: 'livree', cashReceived: 249 },
+  ], 20);
+  assert.equal(r.collected, 518);
+  assert.equal(r.commission, 40);
+  assert.equal(r.toReturn, 478);
+});
+
+test('csv export: spreadsheet formula injection is neutralized', () => {
+  const { toCsv: tc } = require('../src/utils/domain');
+  const csv = tc([{ clientName: '=2+5+cmd', phone: '+212612345678', city: '@Nador', total: -5 }],
+    ['clientName', 'phone', 'city', 'total']);
+  assert.ok(csv.includes("'=2+5+cmd"), csv);
+  assert.ok(csv.includes("'+212612345678"), csv);
+  assert.ok(csv.includes("'@Nador"), csv);
+  assert.ok(csv.includes(',-5'), 'plain negative numbers stay numeric');
+});
+
+test('csv import: BOM and semicolon delimiter (French Excel) parse', () => {
+  const rows = parseCsv('\uFEFFclientName;phone;city\nSara;0612345678;Oujda');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].clientName, 'Sara');
+  assert.equal(rows[0].city, 'Oujda');
+});
+
+test('csv fingerprint: stable for same row, different for different row', () => {
+  const { importFingerprint } = require('../src/utils/domain');
+  const a = importFingerprint(['0612345678', 'PRD-000001', 1, 'Sara', 'Oujda', 20]);
+  const b = importFingerprint(['0612345678', 'prd-000001', '1', ' sara ', 'oujda', '20']);
+  const c = importFingerprint(['0612345678', 'PRD-000001', 2, 'Sara', 'Oujda', 20]);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+});

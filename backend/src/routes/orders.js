@@ -1,12 +1,15 @@
 'use strict';
 const express = require('express');
+const crypto = require('crypto');
 const { Order, Product, Settings, User, nextSeq } = require('../models');
 const { requireAuth, requireRole, sellerIdOf } = require('../middleware/auth');
 const { wrap } = require('../utils/http');
 const {
-  DomainError, assertTransition, normalizePhone, riskScore, nextRelance,
-  parseCsv, toCsv, STATUS_LABELS, REFUSAL_REASONS, SOURCES, TERMINAL,
+  DomainError, assertTransition, normalizePhone, isValidMoroccanPhone, riskScore,
+  nextRelance, parseCsv, toCsv, importFingerprint, STATUS_LABELS, REFUSAL_REASONS,
+  SOURCES, STATUSES, TERMINAL, round2,
 } = require('../utils/domain');
+const v = require('../utils/validate');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -21,7 +24,8 @@ function visibleFilter(req) {
 }
 
 async function findVisibleOrder(req, idOrNumber) {
-  const byId = /^[a-f\d]{24}$/i.test(String(idOrNumber)) ? { _id: idOrNumber } : { number: idOrNumber };
+  const key = String(idOrNumber || '');
+  const byId = v.isObjectId(key) ? { _id: key } : { number: key.toUpperCase() };
   const order = await Order.findOne({ ...visibleFilter(req), ...byId });
   if (!order) throw new DomainError(404, 'Commande introuvable (ou pas à toi).');
   return order;
@@ -38,41 +42,69 @@ async function clientHistory(sellerId, phone) {
   };
 }
 
+async function assertLivreurOfSeller(sellerId, livreurId) {
+  if (!livreurId) return null;
+  const id = v.objectId(livreurId, 'Livreur');
+  const livreur = await User.findOne({ _id: id, role: 'livreur', sellerId }).select('_id');
+  if (!livreur) throw new DomainError(400, 'Livreur introuvable dans ta boutique.');
+  return id;
+}
+
 async function createOrder(sellerId, input, actorId) {
-  const client = input.client || {};
-  const phone = normalizePhone(client.phone);
-  if (!client.name || !phone || !client.city) {
-    throw new DomainError(400, 'Client: nom, téléphone et ville requis.');
+  const clientIn = (input && input.client) || {};
+  const client = {
+    name: v.str(clientIn.name, { field: 'Nom client', required: true, max: 120 }),
+    phone: normalizePhone(v.str(clientIn.phone, { field: 'Téléphone', required: true, max: 20 })),
+    phone2: normalizePhone(v.str(clientIn.phone2, { field: '2e téléphone', max: 20 })),
+    city: v.str(clientIn.city, { field: 'Ville', required: true, max: 80 }),
+    address: v.str(clientIn.address, { field: 'Adresse', max: 300 }),
+    landmark: v.str(clientIn.landmark, { field: 'Repère', max: 200 }),
+  };
+  if (!/^\+?\d{6,15}$/.test(client.phone)) throw new DomainError(400, 'Téléphone invalide.');
+  if (!Array.isArray(input.items) || !input.items.length || input.items.length > 50) {
+    throw new DomainError(400, 'Au moins un produit requis (50 lignes max).');
   }
-  if (!Array.isArray(input.items) || !input.items.length) {
-    throw new DomainError(400, 'Au moins un produit requis.');
-  }
-  const items = [];
+  // Aggregate duplicate lines of the same product before touching stock math.
+  const byProduct = new Map();
   for (const line of input.items) {
+    if (!line || typeof line !== 'object') throw new DomainError(400, 'Ligne produit invalide.');
+    const qty = v.int(line.qty ?? 1, { field: 'Quantité', min: 1, max: 999, required: true });
     const product = line.productId
-      ? await Product.findOne({ _id: line.productId, sellerId })
-      : await Product.findOne({ barcode: String(line.productCode || '').toUpperCase(), sellerId });
+      ? await Product.findOne({ _id: v.objectId(line.productId, 'Produit'), sellerId })
+      : await Product.findOne({
+          barcode: v.str(line.productCode, { field: 'Code produit', required: true, max: 32 }).toUpperCase(),
+          sellerId,
+        });
     if (!product) throw new DomainError(404, `Produit introuvable: ${line.productCode || line.productId}`);
-    const qty = Math.max(1, Number(line.qty) || 1);
-    items.push({
-      productId: product._id, name: product.name, variant: product.variant,
-      qty, unitPrice: product.price, unitCost: product.costPrice || 0,
-    });
+    const prev = byProduct.get(String(product._id));
+    if (prev) prev.qty += qty;
+    else {
+      byProduct.set(String(product._id), {
+        productId: product._id, name: product.name, variant: product.variant,
+        qty, unitPrice: product.price, unitCost: product.costPrice || 0,
+      });
+    }
   }
+  const items = [...byProduct.values()];
+
   const settings = await Settings.findOne({ sellerId });
   let deliveryFee = input.deliveryFee;
   if (deliveryFee == null && settings) {
     const preset = (settings.cityFees || []).find(
-      (c) => c.city && c.city.toLowerCase() === String(client.city).toLowerCase()
+      (c) => c.city && c.city.toLowerCase() === client.city.toLowerCase()
     );
     deliveryFee = preset ? preset.fee : 20;
   }
-  deliveryFee = Number(deliveryFee) || 0;
-  const total = items.reduce((s, i) => s + i.unitPrice * i.qty, 0) + deliveryFee;
+  deliveryFee = v.num(deliveryFee ?? 0, { field: 'Frais de livraison', required: true });
+  const total = round2(items.reduce((s, i) => s + i.unitPrice * i.qty, 0) + deliveryFee);
 
-  const history = await clientHistory(sellerId, phone);
+  const source = input.source == null || input.source === '' ? 'whatsapp' : String(input.source);
+  if (!SOURCES.includes(source)) throw new DomainError(400, `Source inconnue: ${source}`);
+  const livreurId = await assertLivreurOfSeller(sellerId, input.livreurId || null);
+
+  const history = await clientHistory(sellerId, client.phone);
   const risk = riskScore({
-    phone, address: client.address, landmark: client.landmark, total,
+    phone: client.phone, address: client.address, landmark: client.landmark, total,
     duplicateActive: history.active > 0,
     pastRefusals: history.refused, pastDelivered: history.delivered,
   });
@@ -81,51 +113,177 @@ async function createOrder(sellerId, input, actorId) {
   const number = `WSL-${new Date().getFullYear()}-${String(seq).padStart(6, '0')}`;
   const order = await Order.create({
     sellerId,
-    livreurId: input.livreurId || null,
+    livreurId,
     number,
-    client: {
-      name: client.name, phone, phone2: normalizePhone(client.phone2),
-      city: client.city, address: client.address || '', landmark: client.landmark || '',
-    },
-    source: SOURCES.includes(input.source) ? input.source : 'whatsapp',
+    client,
+    source,
     items, deliveryFee, total, risk,
-    carrier: input.carrier || '', awb: input.awb || '',
+    carrier: v.str(input.carrier, { field: 'Transporteur', max: 60 }),
+    awb: v.str(input.awb, { field: 'AWB', max: 80 }),
+    importKey: input.importKey || null, // set only by the CSV import route
     events: [{ by: actorId, kind: 'status', label: 'Commande créée — Nouvelle' }],
   });
   return { order, warnings: risk.reasons, history };
 }
 
-/** Stock effects of a status change. Reserve at confirmation, out at preparation,
- *  back in on return. Checked before saving so a failure changes nothing. */
-async function applyStock(order, from, to) {
-  const products = [];
+/**
+ * Stock plan for a transition: conditional atomic increments.
+ * Each step only applies if the guard holds at update time, so concurrent
+ * requests cannot reserve/restore the same unit twice (audit C2).
+ */
+function stockPlan(order, from, to) {
+  const aggregated = new Map();
   for (const item of order.items) {
-    const p = await Product.findById(item.productId);
-    if (!p) continue;
-    if (to === 'confirmee' && p.stock - p.reserved < item.qty) {
-      throw new DomainError(400, `Stock insuffisant pour « ${p.name} » (disponible: ${p.stock - p.reserved}).`);
+    const key = String(item.productId);
+    aggregated.set(key, (aggregated.get(key) || 0) + item.qty);
+  }
+  const steps = [];
+  for (const [productId, qty] of aggregated) {
+    if (to === 'confirmee') {
+      steps.push({
+        productId, inc: { reserved: qty },
+        guard: { $expr: { $gte: [{ $subtract: ['$stock', '$reserved'] }, qty] } },
+        fail: 'Stock insuffisant pour confirmer cette commande.',
+      });
+    } else if (to === 'annulee' && from === 'confirmee') {
+      steps.push({
+        productId, inc: { reserved: -qty },
+        guard: { reserved: { $gte: qty } }, fail: 'Réservation incohérente.',
+      });
+    } else if (to === 'preparee') {
+      steps.push({
+        productId, inc: { stock: -qty, reserved: -qty },
+        guard: { stock: { $gte: qty }, reserved: { $gte: qty } },
+        fail: 'Stock/réservation insuffisant pour préparer.',
+      });
+    } else if (to === 'retour_recue') {
+      steps.push({ productId, inc: { stock: qty }, guard: {}, fail: null });
     }
-    products.push([p, item.qty]);
   }
-  for (const [p, qty] of products) {
-    if (to === 'confirmee') p.reserved += qty;
-    else if (to === 'annulee' && from === 'confirmee') p.reserved = Math.max(0, p.reserved - qty);
-    else if (to === 'preparee') { p.stock = Math.max(0, p.stock - qty); p.reserved = Math.max(0, p.reserved - qty); }
-    else if (to === 'retour_recue') p.stock += qty;
-    else continue;
-    await p.save();
+  return steps;
+}
+
+async function applyStockPlan(sellerId, steps) {
+  const applied = [];
+  for (const step of steps) {
+    const updated = await Product.findOneAndUpdate(
+      { _id: step.productId, sellerId, ...step.guard },
+      { $inc: step.inc },
+      { new: true }
+    );
+    if (!updated) {
+      // Compensate what this call already applied, then fail the transition.
+      for (const done of applied.reverse()) {
+        const undo = {};
+        for (const [k, val] of Object.entries(done.inc)) undo[k] = -val;
+        await Product.updateOne({ _id: done.productId, sellerId }, { $inc: undo });
+      }
+      const exists = await Product.exists({ _id: step.productId, sellerId });
+      throw new DomainError(400, exists
+        ? (step.fail || 'Stock insuffisant.')
+        : 'Produit de la commande introuvable (supprimé?).');
+    }
+    applied.push(step);
   }
+}
+
+/**
+ * The heart: one status transition, safe under double-tap / double scan /
+ * concurrent retries.
+ * 1. Validate transition + payload.  2. Atomically CLAIM it: conditional
+ *    update filtered on the expected current status — only one caller wins,
+ *    the loser gets 409 and cash/stock are never doubled.
+ * 3. Apply conditional stock increments; on failure, compensate stock and
+ *    roll the claim back (with an honest history event).
+ * Standalone MongoDB has no multi-document transactions; this pattern is
+ * the equivalent guarantee for single-order transitions.
+ */
+async function transitionOrder(req, order, next, body = {}) {
+  const from = order.status;
+  assertTransition(from, next); // 409 duplicate, 400 illegal
+
+  const set = { status: next };
+  if (req.user.role === 'livreur') {
+    if (!['en_livraison', 'livree', 'refusee'].includes(next)) {
+      throw new DomainError(403, 'Le livreur peut seulement: prendre le colis, livrée, refusée.');
+    }
+    if (order.livreurId && String(order.livreurId) !== req.user.id) {
+      throw new DomainError(403, 'Ce colis est assigné à un autre livreur.');
+    }
+    if (!order.livreurId) set.livreurId = req.user.id; // taking the parcel assigns it
+  }
+  if (next === 'livree') {
+    set.cashReceived = v.num(body.cashReceived, { field: 'Cash reçu', required: true });
+    const settings = await Settings.findOne({ sellerId: order.sellerId });
+    const livreurId = set.livreurId || order.livreurId;
+    const livreur = livreurId ? await User.findById(livreurId).select('commissionPerDelivery') : null;
+    set.commission = livreur && livreur.commissionPerDelivery != null
+      ? livreur.commissionPerDelivery
+      : (settings ? settings.commissionPerDelivery : 20);
+    set.deliveredAt = new Date();
+  }
+  if (next === 'refusee') {
+    if (!REFUSAL_REASONS.includes(body.refusalReason)) {
+      throw new DomainError(400, 'Raison du refus requise: ' + REFUSAL_REASONS.join(', '));
+    }
+    set.refusalReason = body.refusalReason;
+    set.refusedAt = new Date();
+  }
+
+  const extra = next === 'livree' ? ` — cash reçu ${set.cashReceived} MAD`
+    : next === 'refusee' ? ` — ${set.refusalReason}` : '';
+  const claimFilter = { _id: order._id, sellerId: order.sellerId, status: from };
+  if (req.user.role === 'livreur') {
+    claimFilter.$or = [{ livreurId: req.user.id }, { livreurId: null }];
+  }
+  const claimed = await Order.findOneAndUpdate(
+    claimFilter,
+    { $set: set, $push: { events: { by: req.user.id, kind: 'status', label: `${STATUS_LABELS[next]}${extra}` } } },
+    { new: true }
+  );
+  if (!claimed) {
+    const current = await Order.findById(order._id).select('status');
+    if (current && current.status === next) {
+      throw new DomainError(409, `Déjà « ${STATUS_LABELS[next]} » — scan en double bloqué.`);
+    }
+    throw new DomainError(409, 'La commande vient de changer de statut, recharge la page.');
+  }
+
+  try {
+    await applyStockPlan(order.sellerId, stockPlan(order, from, next));
+  } catch (err) {
+    // Roll the claim back so no partial update survives.
+    const rollback = { status: from };
+    if (next === 'livree') { rollback.cashReceived = null; rollback.commission = null; rollback.deliveredAt = null; }
+    if (next === 'refusee') { rollback.refusalReason = null; rollback.refusedAt = null; }
+    if (set.livreurId && !order.livreurId) rollback.livreurId = null;
+    await Order.findOneAndUpdate(
+      { _id: order._id, status: next },
+      {
+        $set: rollback,
+        $push: { events: { by: req.user.id, kind: 'note', label: `Transition vers ${STATUS_LABELS[next]} annulée: ${err.message}` } },
+      }
+    );
+    throw err;
+  }
+  return Order.findById(order._id);
 }
 
 router.get('/', wrap(async (req, res) => {
   const filter = visibleFilter(req);
-  if (req.query.status) filter.status = req.query.status;
-  if (req.query.source) filter.source = req.query.source;
+  if (req.query.status) {
+    if (!STATUSES.includes(req.query.status)) throw new DomainError(400, 'Statut inconnu.');
+    filter.status = req.query.status;
+  }
+  if (req.query.source) {
+    if (!SOURCES.includes(req.query.source)) throw new DomainError(400, 'Source inconnue.');
+    filter.source = req.query.source;
+  }
   if (req.query.q) {
-    const q = String(req.query.q);
+    const q = v.escapeRegExp(String(req.query.q).slice(0, 80));
     filter.$and = [{ $or: [
       { number: new RegExp(q, 'i') },
-      { 'client.phone': new RegExp(normalizePhone(q) || q, 'i') },
+      { 'client.phone': new RegExp(v.escapeRegExp(normalizePhone(req.query.q) || String(req.query.q).slice(0, 80)), 'i') },
       { 'client.name': new RegExp(q, 'i') },
       { 'client.city': new RegExp(q, 'i') },
       { awb: new RegExp(q, 'i') },
@@ -139,7 +297,7 @@ router.get('/', wrap(async (req, res) => {
 router.get('/confirmation-queue', requireRole('vendeur'), wrap(async (req, res) => {
   const orders = await Order.find({
     sellerId: req.user.id, status: { $in: ['nouvelle', 'injoignable'] },
-  }).sort({ createdAt: 1 });
+  }).sort({ createdAt: 1 }).limit(500);
   const now = Date.now();
   res.json({
     queue: orders.map((o) => ({
@@ -151,34 +309,51 @@ router.get('/confirmation-queue', requireRole('vendeur'), wrap(async (req, res) 
   });
 }));
 
-router.get('/client-history/:phone', wrap(async (req, res) => {
+/** Private client history: vendeur only (livreur does not need phone history). */
+router.get('/client-history/:phone', requireRole('vendeur'), wrap(async (req, res) => {
   res.json({ history: await clientHistory(sellerIdOf(req), normalizePhone(req.params.phone)) });
 }));
 
 router.post('/', requireRole('vendeur'), wrap(async (req, res) => {
-  const result = await createOrder(req.user.id, req.body || {}, req.user.id);
+  const b = req.body || {};
+  // Whitelist: importKey and other internals can never come from the client.
+  const result = await createOrder(req.user.id, {
+    client: b.client, items: b.items, source: b.source, carrier: b.carrier,
+    awb: b.awb, deliveryFee: b.deliveryFee, livreurId: b.livreurId,
+  }, req.user.id);
   res.status(201).json(result);
 }));
 
 /** CSV import. Columns: clientName,phone,phone2,city,address,landmark,source,
- *  productCode,qty,deliveryFee,carrier,awb — dedupe on phone+productCode+qty active. */
+ *  productCode,qty,deliveryFee,carrier,awb[,allowDuplicate]
+ *  Dedupe by content fingerprint (unique index): importing the same file
+ *  twice adds nothing the second time. Invalid rows are reported, not coerced. */
 router.post('/import-csv', requireRole('vendeur'), wrap(async (req, res) => {
-  const rows = parseCsv((req.body && req.body.csv) || '');
+  const csv = req.body && req.body.csv;
+  if (typeof csv !== 'string' || !csv.trim()) throw new DomainError(400, 'CSV vide ou en-têtes manquants.');
+  const rows = parseCsv(csv);
   if (!rows.length) throw new DomainError(400, 'CSV vide ou en-têtes manquants.');
+  if (rows.length > 1000) throw new DomainError(400, 'CSV trop grand: 1000 lignes max par import.');
   let added = 0; const skipped = []; const errors = [];
   for (const [idx, r] of rows.entries()) {
+    const line = idx + 2;
     try {
-      const phone = normalizePhone(r.phone);
-      const dup = await Order.exists({
-        sellerId: req.user.id, 'client.phone': phone,
-        status: { $nin: TERMINAL },
-        'items.name': { $exists: true },
-      });
-      const sameActive = dup && (await Order.findOne({
-        sellerId: req.user.id, 'client.phone': phone, status: { $nin: TERMINAL },
-      }).select('number'));
-      if (sameActive && r.allowDuplicate !== '1') {
-        skipped.push({ line: idx + 2, phone, reason: `Doublon actif ${sameActive.number}` });
+      const phone = normalizePhone(r.phone || '');
+      if (!r.clientName || !r.city || !r.productCode) {
+        throw new DomainError(400, 'clientName, city et productCode requis.');
+      }
+      if (!isValidMoroccanPhone(phone)) throw new DomainError(400, `Téléphone marocain invalide: ${r.phone || ''}`);
+      const qty = v.int(r.qty === '' || r.qty == null ? 1 : r.qty, { field: 'Quantité', min: 1, max: 999, required: true });
+      const deliveryFee = r.deliveryFee === '' || r.deliveryFee == null
+        ? null : v.num(r.deliveryFee, { field: 'Frais de livraison', required: true });
+      let importKey = importFingerprint([
+        phone, String(r.productCode).toUpperCase(), qty, r.clientName, r.city,
+        deliveryFee == null ? '' : deliveryFee,
+      ]);
+      if (r.allowDuplicate === '1') importKey += ':' + crypto.randomUUID();
+      const already = await Order.exists({ sellerId: req.user.id, importKey });
+      if (already) {
+        skipped.push({ line, phone, reason: 'Déjà importée (même ligne de CSV)' });
         continue;
       }
       await createOrder(req.user.id, {
@@ -186,13 +361,15 @@ router.post('/import-csv', requireRole('vendeur'), wrap(async (req, res) => {
           name: r.clientName, phone, phone2: r.phone2, city: r.city,
           address: r.address, landmark: r.landmark,
         },
-        source: r.source, carrier: r.carrier, awb: r.awb,
-        deliveryFee: r.deliveryFee === '' ? null : Number(r.deliveryFee),
-        items: [{ productCode: r.productCode, qty: Number(r.qty) || 1 }],
+        source: r.source || 'autre', carrier: r.carrier, awb: r.awb,
+        deliveryFee,
+        items: [{ productCode: r.productCode, qty }],
+        importKey,
       }, req.user.id);
       added++;
     } catch (e) {
-      errors.push({ line: idx + 2, error: e.message });
+      if (e && e.code === 11000) skipped.push({ line, phone: r.phone || '', reason: 'Déjà importée (même ligne de CSV)' });
+      else errors.push({ line, error: e.message });
     }
   }
   res.json({ added, skipped, errors });
@@ -216,110 +393,105 @@ router.get('/export.csv', requireRole('vendeur'), wrap(async (req, res) => {
 
 router.get('/:id', wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
-  const history = await clientHistory(sellerIdOf(req), order.client.phone);
+  const history = req.user.role === 'vendeur'
+    ? await clientHistory(sellerIdOf(req), order.client.phone) : null;
   res.json({ order, history });
 }));
 
-/** Edit carrier/AWB/livreur/address before delivery. Vendeur only. */
+/** Edit carrier/AWB/livreur/address before delivery. Vendeur only, whitelisted. */
 router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
   if (TERMINAL.includes(order.status)) throw new DomainError(400, 'Commande terminée: modification impossible.');
   const b = req.body || {};
-  if (b.carrier != null) order.carrier = b.carrier;
-  if (b.awb != null) order.awb = b.awb;
-  if (b.livreurId !== undefined) order.livreurId = b.livreurId || null;
-  if (b.client) Object.assign(order.client, b.client);
-  if (b.deliveryFee != null) {
-    order.deliveryFee = Number(b.deliveryFee) || 0;
-    order.total = order.items.reduce((s, i) => s + i.unitPrice * i.qty, 0) + order.deliveryFee;
+  const set = {};
+  if (b.carrier != null) set.carrier = v.str(b.carrier, { field: 'Transporteur', max: 60 });
+  if (b.awb != null) set.awb = v.str(b.awb, { field: 'AWB', max: 80 });
+  if (b.livreurId !== undefined) set.livreurId = await assertLivreurOfSeller(req.user.id, b.livreurId || null);
+  if (b.client && typeof b.client === 'object') {
+    const c = { ...order.client.toObject() };
+    if (b.client.name != null) c.name = v.str(b.client.name, { field: 'Nom client', required: true, max: 120 });
+    if (b.client.phone != null) c.phone = normalizePhone(v.str(b.client.phone, { field: 'Téléphone', required: true, max: 20 }));
+    if (b.client.phone2 != null) c.phone2 = normalizePhone(v.str(b.client.phone2, { field: '2e téléphone', max: 20 }));
+    if (b.client.city != null) c.city = v.str(b.client.city, { field: 'Ville', required: true, max: 80 });
+    if (b.client.address != null) c.address = v.str(b.client.address, { field: 'Adresse', max: 300 });
+    if (b.client.landmark != null) c.landmark = v.str(b.client.landmark, { field: 'Repère', max: 200 });
+    set.client = c;
   }
-  await order.save();
-  res.json({ order });
+  if (b.deliveryFee != null) {
+    set.deliveryFee = v.num(b.deliveryFee, { field: 'Frais de livraison', required: true });
+    set.total = round2(order.items.reduce((s, i) => s + i.unitPrice * i.qty, 0) + set.deliveryFee);
+  }
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, sellerId: req.user.id }, { $set: set }, { new: true, runValidators: true }
+  );
+  res.json({ order: updated });
 }));
 
 /** The heart: status change by button or by scan. Duplicate step -> 409. */
 router.post('/:id/status', wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
-  const next = req.body && req.body.status;
-  assertTransition(order.status, next); // 409 duplicate, 400 illegal
-
-  if (req.user.role === 'livreur') {
-    if (!['en_livraison', 'livree', 'refusee'].includes(next)) {
-      throw new DomainError(403, 'Le livreur peut seulement: prendre le colis, livrée, refusée.');
-    }
-    if (order.livreurId && String(order.livreurId) !== req.user.id) {
-      throw new DomainError(403, 'Ce colis est assigné à un autre livreur.');
-    }
-    if (!order.livreurId) order.livreurId = req.user.id; // taking the parcel assigns it
-  }
-
-  const from = order.status;
-  if (next === 'livree') {
-    const cash = req.body.cashReceived;
-    if (cash == null || Number(cash) < 0) throw new DomainError(400, 'Cash reçu requis pour marquer livrée.');
-    order.cashReceived = Number(cash);
-    const settings = await Settings.findOne({ sellerId: order.sellerId });
-    const livreur = order.livreurId ? await User.findById(order.livreurId) : null;
-    order.commission = livreur && livreur.commissionPerDelivery != null
-      ? livreur.commissionPerDelivery
-      : (settings ? settings.commissionPerDelivery : 20);
-    order.deliveredAt = new Date();
-  }
-  if (next === 'refusee') {
-    if (!REFUSAL_REASONS.includes(req.body.refusalReason)) {
-      throw new DomainError(400, 'Raison du refus requise: ' + REFUSAL_REASONS.join(', '));
-    }
-    order.refusalReason = req.body.refusalReason;
-  }
-
-  await applyStock(order, from, next);
-  order.status = next;
-  const extra = next === 'livree' ? ` — cash reçu ${order.cashReceived} MAD`
-    : next === 'refusee' ? ` — ${order.refusalReason}` : '';
-  order.events.push({ by: req.user.id, kind: 'status', label: `${STATUS_LABELS[next]}${extra}` });
-  await order.save();
-  res.json({ order });
+  const updated = await transitionOrder(req, order, req.body && req.body.status, req.body || {});
+  res.json({ order: updated });
 }));
 
 /** Confirmation call attempt (no answer): logs it and schedules the relance. */
 router.post('/:id/call-attempt', requireRole('vendeur'), wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
-  if (!['nouvelle', 'injoignable'].includes(order.status)) {
-    throw new DomainError(400, 'Appels de confirmation seulement avant confirmation.');
-  }
-  order.callAttempts.push({ by: req.user.id, note: (req.body && req.body.note) || 'Pas de réponse' });
-  order.nextRelanceAt = nextRelance(order.callAttempts.length);
-  order.events.push({
-    by: req.user.id, kind: 'call',
-    label: `Appel de confirmation n°${order.callAttempts.length} — pas de réponse`,
-  });
-  await order.save();
+  const note = v.str(req.body && req.body.note, { field: 'Note', max: 200 }) || 'Pas de réponse';
+  const updated = await Order.findOneAndUpdate(
+    { _id: order._id, sellerId: req.user.id, status: { $in: ['nouvelle', 'injoignable'] } },
+    {
+      $push: {
+        callAttempts: { by: req.user.id, note },
+        events: { by: req.user.id, kind: 'call', label: 'Appel de confirmation — pas de réponse' },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw new DomainError(400, 'Appels de confirmation seulement avant confirmation.');
+  updated.nextRelanceAt = nextRelance(updated.callAttempts.length);
+  await updated.save();
   res.json({
-    order,
-    attempts: order.callAttempts.length,
-    suggestInjoignable: order.callAttempts.length >= 4,
-    nextRelanceAt: order.nextRelanceAt,
+    order: updated,
+    attempts: updated.callAttempts.length,
+    suggestInjoignable: updated.callAttempts.length >= 4,
+    nextRelanceAt: updated.nextRelanceAt,
   });
 }));
 
 /** Delivery attempt: client absent -> reschedule, parcel stays en livraison. */
 router.post('/:id/delivery-attempt', wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
-  if (order.status !== 'en_livraison') throw new DomainError(400, 'Tentative seulement en livraison.');
   if (req.user.role === 'livreur' && order.livreurId && String(order.livreurId) !== req.user.id) {
     throw new DomainError(403, 'Ce colis est assigné à un autre livreur.');
   }
-  order.deliveryAttempts += 1;
-  order.rescheduleDate = req.body && req.body.rescheduleDate ? new Date(req.body.rescheduleDate) : null;
-  order.events.push({
-    by: req.user.id, kind: 'delivery_attempt',
-    label: `Tentative de livraison n°${order.deliveryAttempts} — client absent` +
-      (order.rescheduleDate ? `, reporté au ${order.rescheduleDate.toISOString().slice(0, 10)}` : ''),
-  });
-  await order.save();
-  res.json({ order });
+  let rescheduleDate = null;
+  if (req.body && req.body.rescheduleDate) {
+    rescheduleDate = new Date(req.body.rescheduleDate);
+    if (Number.isNaN(rescheduleDate.getTime())) throw new DomainError(400, 'Date de report invalide.');
+  }
+  const filter = { _id: order._id, sellerId: sellerIdOf(req), status: 'en_livraison' };
+  if (req.user.role === 'livreur') filter.$or = [{ livreurId: req.user.id }, { livreurId: null }];
+  const updated = await Order.findOneAndUpdate(
+    filter,
+    {
+      $inc: { deliveryAttempts: 1 },
+      $set: { rescheduleDate },
+      $push: {
+        events: {
+          by: req.user.id, kind: 'delivery_attempt',
+          label: 'Tentative de livraison — client absent' +
+            (rescheduleDate ? `, reporté au ${rescheduleDate.toISOString().slice(0, 10)}` : ''),
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) throw new DomainError(400, 'Tentative seulement en livraison.');
+  res.json({ order: updated });
 }));
 
 module.exports = router;
 module.exports.createOrder = createOrder;
 module.exports.findVisibleOrder = findVisibleOrder;
+module.exports.transitionOrder = transitionOrder;

@@ -205,11 +205,14 @@ function nextRelance(attempts, from = new Date()) {
   return new Date(from.getTime() + hours * 3600 * 1000);
 }
 
-/** Minimal CSV: parse with quoted fields, serialize with quoting. */
+/** Minimal CSV: parse with quoted fields, serialize with quoting.
+ *  Tolerates a UTF-8 BOM and ';' delimiter (French Excel default). */
 function parseCsv(text) {
   const rows = [];
   let row = [], field = '', inQuotes = false;
-  const s = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const s = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const firstLine = s.split('\n')[0] || '';
+  const delim = (firstLine.match(/;/g) || []).length > (firstLine.match(/,/g) || []).length ? ';' : ',';
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (inQuotes) {
@@ -217,7 +220,7 @@ function parseCsv(text) {
       else if (c === '"') inQuotes = false;
       else field += c;
     } else if (c === '"') inQuotes = true;
-    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === delim) { row.push(field); field = ''; }
     else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
     else field += c;
   }
@@ -234,14 +237,30 @@ function parseCsv(text) {
 
 function toCsv(rows, headers) {
   const esc = (v) => {
-    const s = v == null ? '' : String(v);
+    let s = v == null ? '' : String(v);
+    // Spreadsheet formula injection: a cell starting with = + - @ (or tab/CR
+    // before them) executes as a formula in Excel/Sheets. Neutralize with '.
+    if (/^[\t\r ]*[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s.trim())) s = "'" + s;
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   return [headers.join(','), ...rows.map((r) => headers.map((h) => esc(r[h])).join(','))].join('\n');
 }
 
+/**
+ * Stable fingerprint of one imported CSV row. Stored on the order with a
+ * unique (sellerId, importKey) index so importing the same file twice can
+ * never create duplicates — even after the first copy was delivered.
+ * A genuinely repeated identical order can pass allowDuplicate=1 in the CSV,
+ * which salts the fingerprint with a random suffix at import time.
+ */
+function importFingerprint(parts) {
+  const crypto = require('crypto');
+  const canonical = parts.map((p) => String(p ?? '').trim().toLowerCase()).join('|');
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
 module.exports = {
   STATUSES, STATUS_LABELS, TRANSITIONS, TERMINAL, REFUSAL_REASONS, SOURCES,
   DomainError, assertTransition, normalizePhone, isValidMoroccanPhone,
-  riskScore, cashReport, profitReport, nextRelance, parseCsv, toCsv, round2, rate,
+  riskScore, cashReport, profitReport, nextRelance, parseCsv, toCsv, importFingerprint, round2, rate,
 };

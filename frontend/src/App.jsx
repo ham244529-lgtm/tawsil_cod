@@ -17,14 +17,15 @@ function Auth({ onLogin }) {
   const [mode, setMode] = useState('login');
   const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', shopName: '' });
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   async function submit(e) {
-    e.preventDefault(); setError('');
+    e.preventDefault(); setError(''); setBusy(true);
     try {
       const data = await api(mode === 'login' ? '/auth/login' : '/auth/register', { method: 'POST', body: form });
       saveSession(data.token, data.user);
       onLogin(data.user);
-    } catch (err) { setError(err.message); }
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
   return (
     <div className="auth-wrap">
@@ -32,16 +33,17 @@ function Auth({ onLogin }) {
       <p className="muted">Paiement à la livraison au Maroc: tickets code-barres, confirmation, livraison, cash. Aucune commande perdue, aucun cash perdu.</p>
       <form className="card" onSubmit={submit}>
         <h1>{mode === 'login' ? 'Connexion' : 'Créer ma boutique'}</h1>
-        {error && <div className="error">{error}</div>}
+        {loading && <div className="ok">Chargement de tes données…</div>}
+      {error && <div className="error">{error} <button className="btn" onClick={reload}>Réessayer</button></div>}
         {mode === 'register' && (<>
           <label>Nom</label><input value={form.name} onChange={set('name')} required />
           <label>Nom de la boutique</label><input value={form.shopName} onChange={set('shopName')} />
           <label>Téléphone</label><input value={form.phone} onChange={set('phone')} placeholder="06…" />
         </>)}
         <label>Email</label><input type="email" value={form.email} onChange={set('email')} required />
-        <label>Mot de passe</label><input type="password" value={form.password} onChange={set('password')} required />
-        <button className="btn primary big" style={{ width: '100%' }}>
-          {mode === 'login' ? 'Se connecter' : 'Créer le compte vendeur'}
+        <label>Mot de passe (8+ caractères)</label><input type="password" value={form.password} onChange={set('password')} required minLength={mode === 'register' ? 8 : undefined} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
+        <button className="btn primary big" style={{ width: '100%' }} disabled={busy}>
+          {busy ? 'Un instant…' : mode === 'login' ? 'Se connecter' : 'Créer le compte vendeur'}
         </button>
         <p className="hint">
           {mode === 'login'
@@ -62,6 +64,7 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [printTicket, setPrintTicket] = useState(null);
   const [selected, setSelected] = useState(null);
+  const [loading, setLoading] = useState(true);
 
   const reload = useCallback(async () => {
     if (!user) return;
@@ -77,10 +80,10 @@ export default function App() {
         ]);
       }
       setData({ products: products.products, orders: orders.orders, settings: settings.settings, stats, cash, queue, livreurs });
-      setError('');
+      setError(''); setLoading(false);
     } catch (err) {
       if (/Connexion|Session/.test(err.message)) { clearSession(); setUser(null); }
-      else setError(err.message);
+      else { setError(err.message); setLoading(false); }
     }
   }, [user]);
 
@@ -99,7 +102,8 @@ export default function App() {
           <button className="btn" onClick={() => { clearSession(); setUser(null); }}>Sortir</button>
         </div>
       </div>
-      {error && <div className="error">{error}</div>}
+      {loading && <div className="ok">Chargement de tes données…</div>}
+      {error && <div className="error">{error} <button className="btn" onClick={reload}>Réessayer</button></div>}
       {notice && <div className="ok">{notice}</div>}
       {view === 'accueil' && <Dashboard ctx={ctx} />}
       {view === 'confirmer' && <Confirmation ctx={ctx} />}
@@ -141,7 +145,7 @@ function Dashboard({ ctx }) {
         <div className="stat"><div className="v">{cash ? mad(cash.collected) : '—'}</div><div className="l">Cash collecté aujourd'hui</div></div>
         <div className="stat"><div className="v">{cash ? mad(cash.toReturn) : '—'}</div><div className="l">À remettre au vendeur</div></div>
         {s && <div className="stat"><div className="v">{s.profit.deliveryRate}%</div><div className="l">Taux de livraison</div></div>}
-        {s && user.role === 'vendeur' && <div className="stat"><div className="v">{mad(s.profit.netProfit)}</div><div className="l">Profit net estimé</div></div>}
+        {s && s.profit.netProfit !== undefined && <div className="stat"><div className="v">{mad(s.profit.netProfit)}</div><div className="l">Profit net estimé</div></div>}
       </div>
       {s && s.lowStock.length > 0 && (
         <div className="alert">Stock faible: {s.lowStock.map((p) => `${p.name} (${p.available})`).join(' · ')}</div>
@@ -216,9 +220,11 @@ function Confirmation({ ctx }) {
             <button className="btn primary" onClick={() => act(o,
               () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'confirmee' } }),
               'Commande confirmée, stock réservé ✅')}>✅ Confirmée</button>
-            <button className="btn" onClick={() => act(o,
-              () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'injoignable' } }),
-              'Marquée injoignable.')}>Injoignable</button>
+            {o.status !== 'injoignable' && (
+              <button className="btn" onClick={() => act(o,
+                () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'injoignable' } }),
+                'Marquée injoignable.')}>Injoignable</button>
+            )}
             <button className="btn danger" onClick={() => act(o,
               () => api(`/orders/${o._id}/status`, { method: 'POST', body: { status: 'annulee' } }),
               'Commande annulée.')}>Annuler</button>
@@ -431,7 +437,7 @@ function OrderDetail({ ctx, order }) {
           </div>
         )}
         {user.role === 'vendeur' && !['livree', 'retour_recue', 'annulee'].includes(order.status) && (
-          <AssignPanel ctx={ctx} order={order} />
+          <AssignPanel key={order._id} ctx={ctx} order={order} />
         )}
       </div>
 
@@ -480,18 +486,31 @@ function AssignPanel({ ctx, order }) {
 
 function Products({ ctx }) {
   const { data, reload, setError, setNotice, setPrintTicket } = ctx;
-  const [form, setForm] = useState({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '' });
+  const [form, setForm] = useState({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '', photoUrl: '' });
+  const [editing, setEditing] = useState(null);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   async function create(e) {
     e.preventDefault();
     try {
-      const d = await api('/products', {
-        method: 'POST',
-        body: { ...form, price: Number(form.price), costPrice: Number(form.costPrice) || 0, stock: Number(form.stock) || 0 },
-      });
-      setNotice(`Produit ${d.product.barcode} créé.`); setForm({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '' });
+      const body = { ...form, price: Number(form.price), costPrice: Number(form.costPrice) || 0, stock: Number(form.stock) || 0 };
+      const d = editing
+        ? await api(`/products/${editing}`, { method: 'PATCH', body })
+        : await api('/products', { method: 'POST', body });
+      setNotice(editing ? `Produit ${d.product.barcode} modifié.` : `Produit ${d.product.barcode} créé.`);
+      setEditing(null);
+      setForm({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '', photoUrl: '' });
       await reload();
     } catch (err) { setError(err.message); }
+  }
+  function edit(p) {
+    setEditing(p._id);
+    setForm({ name: p.name, variant: p.variant || '', price: p.price, costPrice: p.costPrice || 0, stock: p.stock, ean: p.ean || '', photoUrl: p.photoUrl || '' });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  async function remove(p) {
+    if (!window.confirm(`Supprimer ${p.name} (${p.barcode})?`)) return;
+    try { await api(`/products/${p._id}`, { method: 'DELETE' }); setNotice('Produit supprimé.'); await reload(); }
+    catch (e) { setError(e.message); }
   }
   async function stock(p, delta) {
     try { await api(`/products/${p._id}/stock`, { method: 'POST', body: { delta } }); await reload(); }
@@ -508,14 +527,17 @@ function Products({ ctx }) {
           <div><label>Coût produit MAD (profit)</label><input type="number" value={form.costPrice} onChange={set('costPrice')} /></div>
           <div><label>Stock départ</label><input type="number" value={form.stock} onChange={set('stock')} /></div>
           <div><label>EAN usine (optionnel)</label><input value={form.ean} onChange={set('ean')} /></div>
+          <div><label>Photo URL (optionnel)</label><input value={form.photoUrl} onChange={set('photoUrl')} placeholder="https://…" /></div>
         </div>
-        <button className="btn primary big">Créer + générer le code-barres PRD</button>
+        <button className="btn primary big">{editing ? 'Enregistrer les modifications' : 'Créer + générer le code-barres PRD'}</button>
+        {editing && <button type="button" className="btn" onClick={() => { setEditing(null); setForm({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '', photoUrl: '' }); }}>Annuler</button>}
       </form>
       <div className="grid">
         {data.products.map((p) => (
           <div className="card" key={p._id} style={{ margin: 0 }}>
             <div className="spread"><strong>{p.name}</strong>{p.lowStock && <span className="badge refusee">Stock faible</span>}</div>
             <div className="muted">{p.variant} · {p.barcode}</div>
+            {p.photoUrl && <img src={p.photoUrl} alt={p.name} style={{ width: '100%', maxHeight: 140, objectFit: 'cover', borderRadius: 10 }} /> }
             <div style={{ textAlign: 'center' }}><Barcode value={p.barcode} height={44} /></div>
             <div>Prix {mad(p.price)} · coût {mad(p.costPrice)}</div>
             <div>Stock {p.stock} · réservé {p.reserved} · <strong>disponible {p.available}</strong></div>
@@ -524,6 +546,8 @@ function Products({ ctx }) {
               <button className="btn" onClick={() => stock(p, 10)}>+10</button>
               <button className="btn" onClick={() => stock(p, -1)}>−1</button>
               <button className="btn" onClick={() => setPrintTicket(<ProductTicket product={p} />)}>🖨 Étiquette</button>
+              <button className="btn" onClick={() => edit(p)}>✏ Modifier</button>
+              <button className="btn danger" onClick={() => remove(p)}>Supprimer</button>
             </div>
           </div>
         ))}
@@ -569,12 +593,22 @@ function Scan({ ctx }) {
       setCameraOn(true);
       requestAnimationFrame(async () => {
         if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
-        const detector = new window.BarcodeDetector({ formats: ['code_128', 'ean_13', 'qr_code'] });
+        let detector;
+        try {
+          detector = new window.BarcodeDetector({ formats: ['code_128', 'ean_13', 'qr_code'] });
+        } catch {
+          stopCamera();
+          setError('Caméra code-barres non supportée ici: tape le code ou utilise un scanner USB.');
+          return;
+        }
+        let detecting = false;
         timerRef.current = setInterval(async () => {
+          if (detecting || !videoRef.current) return;
+          detecting = true;
           try {
             const codes = await detector.detect(videoRef.current);
             if (codes.length) { stopCamera(); setCode(codes[0].rawValue); lookup(codes[0].rawValue); }
-          } catch { /* keep scanning */ }
+          } catch { /* keep scanning */ } finally { detecting = false; }
         }, 400);
       });
     } catch {
@@ -696,12 +730,13 @@ function Stats({ ctx }) {
     <div>
       <h1>📊 Statistiques & profit réel</h1>
       <div className="stats-grid">
-        <div className="stat"><div className="v">{mad(p.netProfit)}</div><div className="l">Profit net estimé</div></div>
+        {p.netProfit !== undefined && <div className="stat"><div className="v">{mad(p.netProfit)}</div><div className="l">Profit net estimé</div></div>}
         <div className="stat"><div className="v">{mad(p.collected)}</div><div className="l">Encaissé</div></div>
         <div className="stat"><div className="v">{p.deliveryRate}%</div><div className="l">Taux de livraison</div></div>
         <div className="stat"><div className="v">{p.refusalRate}%</div><div className="l">Taux de refus</div></div>
         <div className="stat"><div className="v">{mad(p.costPerCollectedOrder)}</div><div className="l">Coût par commande encaissée</div></div>
       </div>
+      {p.netProfit !== undefined && (
       <div className="card">
         <h2>Détail du profit</h2>
         <div className="spread"><span>Encaissé</span><span>{mad(p.collected)}</span></div>
@@ -712,6 +747,15 @@ function Stats({ ctx }) {
         <div className="spread"><span>− Commission livreur</span><span>{mad(p.commission)}</span></div>
         <div className="spread"><strong>= Profit net</strong><strong>{mad(p.netProfit)}</strong></div>
       </div>
+      )}
+      {s.cashByDay && (
+        <div className="card">
+          <h2>Cash encaissé — 7 derniers jours</h2>
+          {s.cashByDay.map((d) => (
+            <div className="spread" key={d.date}><span>{d.date}</span><span>{d.delivered} livrée(s) · {mad(d.collected)}</span></div>
+          ))}
+        </div>
+      )}
       <div className="card">
         <h2>Par statut</h2>
         {Object.entries(s.byStatus).map(([k, v]) => (
