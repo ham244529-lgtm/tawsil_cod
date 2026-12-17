@@ -259,8 +259,55 @@ function importFingerprint(parts) {
   return crypto.createHash('sha256').update(canonical).digest('hex');
 }
 
+
+/**
+ * Derive balances from ledger entries (pure; entries are the source of truth).
+ * Wassel records/reconciles only — these numbers describe cash held by
+ * livreurs/providers and owed to the seller, never money held by Wassel.
+ * - expected:   COD amounts expected (posted when a parcel goes out)
+ * - collected:  cash actually collected at delivery
+ * - deliveryFees / commissions: recorded charges
+ * - sellerDue:  collected - commission (+ signed corrections)
+ * - reported:   cash livreurs say they will hand over
+ * - confirmedHandovers: cash the seller confirmed receiving (handover kind)
+ * - settlements: external-provider settlements recorded as received
+ * - discrepancies: signed mismatch total (confirmed - reported etc.)
+ * - outstanding: sellerDue - confirmedHandovers - settlements
+ */
+function ledgerBalances(entries) {
+  const sum = (type, pred) => round2(entries
+    .filter((e) => e.type === type && (!pred || pred(e)))
+    .reduce((a, e) => a + (Number(e.amount) || 0), 0));
+  const collected = sum('cash_collected');
+  const commissions = sum('commission');
+  // A correction aimed at cod_expected (refused parcel) nets the expectation,
+  // it must not reduce what the seller is due. Other corrections adjust due.
+  const corrections = sum('correction', (e) => !e.meta || e.meta.appliesTo !== 'cod_expected');
+  const expectedCorrections = sum('correction', (e) => e.meta && e.meta.appliesTo === 'cod_expected');
+  const sellerDueEntries = entries.filter((e) => e.type === 'seller_due');
+  const sellerDue = sellerDueEntries.length
+    ? round2(sum('seller_due') + corrections)
+    : round2(collected - commissions + corrections);
+  const confirmedHandovers = sum('settlement_recorded', (e) => e.meta && e.meta.kind === 'handover_confirm');
+  const settlements = sum('settlement_recorded', (e) => !e.meta || e.meta.kind !== 'handover_confirm');
+  return {
+    expected: round2(sum('cod_expected') + expectedCorrections),
+    collected,
+    deliveryFees: sum('delivery_fee'),
+    commissions,
+    sellerDue,
+    corrections,
+    reported: sum('cash_handover'),
+    confirmedHandovers,
+    settlements,
+    discrepancies: sum('discrepancy'),
+    outstanding: round2(sellerDue - confirmedHandovers - settlements),
+    entriesCount: entries.length,
+  };
+}
+
 module.exports = {
   STATUSES, STATUS_LABELS, TRANSITIONS, TERMINAL, REFUSAL_REASONS, SOURCES,
   DomainError, assertTransition, normalizePhone, isValidMoroccanPhone,
-  riskScore, cashReport, profitReport, nextRelance, parseCsv, toCsv, importFingerprint, round2, rate,
+  riskScore, cashReport, profitReport, ledgerBalances, nextRelance, parseCsv, toCsv, importFingerprint, round2, rate,
 };

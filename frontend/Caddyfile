@@ -1,0 +1,15 @@
+# DOMAIN is set in docker-compose.prod.yml / .env.prod (e.g. app.wassel.ma).
+# Caddy obtains and renews the HTTPS certificate automatically (camera
+# scanning requires HTTPS). For a first test without a domain, use
+# DOMAIN=localhost (self-signed) — camera will still need a real domain.
+{$DOMAIN:localhost} {
+	encode gzip
+	handle /api/* {
+		reverse_proxy backend:4000
+	}
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

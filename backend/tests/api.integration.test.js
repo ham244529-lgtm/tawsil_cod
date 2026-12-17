@@ -20,10 +20,17 @@ let request; let app; let mongoose; let User;
 before(async () => {
   try {
     const { MongoMemoryServer } = require('mongodb-memory-server');
-    mongod = await MongoMemoryServer.create();
+    // dbPath on the home filesystem: /tmp may be a small tmpfs and mongod
+    // refuses to start with <500MB free there.
+    const fs = require('fs'); const os = require('os'); const path2 = require('path');
+    fs.mkdirSync(path2.join(os.homedir(), '.cache'), { recursive: true });
+    const dbPath = fs.mkdtempSync(path2.join(os.homedir(), '.cache', 'wassel-mongo-'));
+    mongod = await MongoMemoryServer.create({ instance: { dbPath } });
+    mongod.__dbPath = dbPath;
     mongoose = require('mongoose');
     await mongoose.connect(mongod.getUri());
     app = require('../src/app');
+    await mongoose.syncIndexes();
     request = require('supertest')(app);
     ({ User } = require('../src/models'));
   } catch (err) {
@@ -35,6 +42,9 @@ before(async () => {
 after(async () => {
   if (mongoose) await mongoose.disconnect().catch(() => {});
   if (mongod) await mongod.stop().catch(() => {});
+  if (mongod && mongod.__dbPath) {
+    require('fs').rmSync(mongod.__dbPath, { recursive: true, force: true });
+  }
 });
 
 function it(name, fn) {

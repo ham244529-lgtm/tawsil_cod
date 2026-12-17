@@ -2,15 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, downloadCsv, getToken, getUser, saveSession, clearSession } from './api.js';
 import { STATUS, NEXT, SOURCES, REFUSALS, mad, waLink, whatsappTemplate, darijaScript, ageLabel } from './utils.js';
 import Barcode from './Barcode.jsx';
+import { t, getLang, saveLang, MOROCCAN_CITIES } from './i18n.js';
 import { ProductTicket, OrderTicket, PrintOverlay } from './Tickets.jsx';
 
 const NAV_VENDEUR = [
-  ['accueil', '🏠 Accueil'], ['confirmer', '📞 Confirmer'], ['commandes', '📦 Commandes'],
-  ['produits', '🏷 Produits'], ['scanner', '📷 Scanner'], ['cash', '💵 Cash'],
-  ['stats', '📊 Stats'], ['reglages', '⚙ Réglages'],
+  ['accueil', '🏠', 'nav_accueil'], ['confirmer', '📞', 'nav_confirmer'],
+  ['commandes', '📦', 'nav_commandes'], ['produits', '🏷', 'nav_produits'],
+  ['scanner', '📷', 'nav_scanner'], ['cash', '💵', 'nav_cash'],
+  ['finance', '🧾', 'nav_finance'], ['stats', '📊', 'nav_stats'],
+  ['reglages', '⚙', 'nav_reglages'],
 ];
 const NAV_LIVREUR = [
-  ['accueil', '🏠 Accueil'], ['commandes', '🚚 Livraisons'], ['scanner', '📷 Scanner'], ['cash', '💵 Mon cash'],
+  ['accueil', '🏠', 'nav_accueil'], ['commandes', '🚚', 'nav_livraisons'],
+  ['scanner', '📷', 'nav_scanner'], ['cash', '💵', 'nav_mon_cash'],
+  ['finance', '🧾', 'nav_finance'],
 ];
 
 function Auth({ onLogin }) {
@@ -33,8 +38,7 @@ function Auth({ onLogin }) {
       <p className="muted">Paiement à la livraison au Maroc: tickets code-barres, confirmation, livraison, cash. Aucune commande perdue, aucun cash perdu.</p>
       <form className="card" onSubmit={submit}>
         <h1>{mode === 'login' ? 'Connexion' : 'Créer ma boutique'}</h1>
-        {loading && <div className="ok">Chargement de tes données…</div>}
-      {error && <div className="error">{error} <button className="btn" onClick={reload}>Réessayer</button></div>}
+        {error && <div className="error">{error}</div>}
         {mode === 'register' && (<>
           <label>Nom</label><input value={form.name} onChange={set('name')} required />
           <label>Nom de la boutique</label><input value={form.shopName} onChange={set('shopName')} />
@@ -59,18 +63,21 @@ function Auth({ onLogin }) {
 export default function App() {
   const [user, setUser] = useState(getToken() ? getUser() : null);
   const [view, setView] = useState('accueil');
-  const [data, setData] = useState({ products: [], orders: [], queue: [], settings: {}, stats: null, cash: null, livreurs: [] });
+  const [data, setData] = useState({ products: [], orders: [], queue: [], settings: {}, stats: null, cash: null, livreurs: [], finance: null, handovers: [], ledger: [] });
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [printTicket, setPrintTicket] = useState(null);
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [lang, setLang] = useState(getLang());
+  useEffect(() => { saveLang(lang); }, [lang]);
 
   const reload = useCallback(async () => {
     if (!user) return;
     try {
-      const [products, orders, settings, stats, cash] = await Promise.all([
+      const [products, orders, settings, stats, cash, finance, handovers, ledgerRes] = await Promise.all([
         api('/products'), api('/orders'), api('/settings'), api('/stats/summary'), api('/cash/today'),
+        api('/finance/balances'), api('/finance/handovers'), api('/finance/ledger?limit=50'),
       ]);
       let queue = [], livreurs = [];
       if (user.role === 'vendeur') {
@@ -79,7 +86,7 @@ export default function App() {
           api('/auth/livreurs').then((d) => d.livreurs),
         ]);
       }
-      setData({ products: products.products, orders: orders.orders, settings: settings.settings, stats, cash, queue, livreurs });
+      setData({ products: products.products, orders: orders.orders, settings: settings.settings, stats, cash, queue, livreurs, finance, handovers: handovers.handovers, ledger: ledgerRes.entries });
       setError(''); setLoading(false);
     } catch (err) {
       if (/Connexion|Session/.test(err.message)) { clearSession(); setUser(null); }
@@ -90,7 +97,7 @@ export default function App() {
   useEffect(() => { reload(); }, [reload]);
 
   if (!user) return <Auth onLogin={setUser} />;
-  const ctx = { user, data, reload, setError, setNotice, setPrintTicket, selected, setSelected, setView };
+  const ctx = { user, data, reload, setError, setNotice, setPrintTicket, selected, setSelected, setView, lang };
   const nav = user.role === 'vendeur' ? NAV_VENDEUR : NAV_LIVREUR;
 
   return (
@@ -99,10 +106,13 @@ export default function App() {
         <div className="logo">Wassel <span>COD</span></div>
         <div className="row">
           <span className="badge">{user.name} · {user.role}</span>
-          <button className="btn" onClick={() => { clearSession(); setUser(null); }}>Sortir</button>
+          <button className="btn" onClick={() => setLang(lang === 'ar' ? 'fr' : 'ar')}>
+            {lang === 'ar' ? 'Français' : 'العربية'}
+          </button>
+          <button className="btn" onClick={() => { clearSession(); setUser(null); }}>{t(lang, 'logout')}</button>
         </div>
       </div>
-      {loading && <div className="ok">Chargement de tes données…</div>}
+      {loading && <div className="ok">{t(lang, 'loading')}</div>}
       {error && <div className="error">{error} <button className="btn" onClick={reload}>Réessayer</button></div>}
       {notice && <div className="ok">{notice}</div>}
       {view === 'accueil' && <Dashboard ctx={ctx} />}
@@ -113,12 +123,13 @@ export default function App() {
       {view === 'produits' && <Products ctx={ctx} />}
       {view === 'scanner' && <Scan ctx={ctx} />}
       {view === 'cash' && <Cash ctx={ctx} />}
+      {view === 'finance' && <Finance ctx={ctx} />}
       {view === 'stats' && <Stats ctx={ctx} />}
       {view === 'reglages' && <SettingsView ctx={ctx} />}
       <nav className="bottom-nav">
-        {nav.map(([key, label]) => (
+        {nav.map(([key, icon, labelKey]) => (
           <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); setSelected(null); setNotice(''); }}>
-            {label}{key === 'confirmer' && data.queue.length ? ` (${data.queue.length})` : ''}
+            {icon} {t(lang, labelKey)}{key === 'confirmer' && data.queue.length ? ` (${data.queue.length})` : ''}
           </button>
         ))}
       </nav>
@@ -128,36 +139,44 @@ export default function App() {
 }
 
 function Dashboard({ ctx }) {
-  const { data, user, setView } = ctx;
+  const { data, user, setView, lang } = ctx;
   const s = data.stats;
   const cash = data.cash;
   return (
     <div>
-      <h1>Salam {user.name} 👋</h1>
+      <h1>{t(lang, 'hello')} {user.name} 👋</h1>
       {s && (s.alerts.toConfirmOver24h > 0 || s.alerts.stuckInDeliveryOver48h > 0 || s.alerts.returnsToReceive > 0) && (
         <div className="alert">
           ⚠ {s.alerts.toConfirmOver24h} à confirmer depuis +24h · {s.alerts.stuckInDeliveryOver48h} colis bloqués +48h · {s.alerts.returnsToReceive} retours à réceptionner
         </div>
       )}
       <div className="stats-grid">
-        <div className="stat"><div className="v">{data.queue.length}</div><div className="l">À confirmer</div></div>
-        <div className="stat"><div className="v">{data.orders.filter((o) => o.status === 'en_livraison').length}</div><div className="l">En livraison</div></div>
-        <div className="stat"><div className="v">{cash ? mad(cash.collected) : '—'}</div><div className="l">Cash collecté aujourd'hui</div></div>
-        <div className="stat"><div className="v">{cash ? mad(cash.toReturn) : '—'}</div><div className="l">À remettre au vendeur</div></div>
-        {s && <div className="stat"><div className="v">{s.profit.deliveryRate}%</div><div className="l">Taux de livraison</div></div>}
-        {s && s.profit.netProfit !== undefined && <div className="stat"><div className="v">{mad(s.profit.netProfit)}</div><div className="l">Profit net estimé</div></div>}
+        <div className="stat"><div className="v">{data.queue.length}</div><div className="l">{t(lang, 'to_confirm')}</div></div>
+        <div className="stat"><div className="v">{data.orders.filter((o) => o.status === 'en_livraison').length}</div><div className="l">{t(lang, 'in_delivery')}</div></div>
+        <div className="stat"><div className="v">{cash ? mad(cash.collected) : '—'}</div><div className="l">{t(lang, 'cash_today')}</div></div>
+        <div className="stat"><div className="v">{cash ? mad(cash.toReturn) : '—'}</div><div className="l">{t(lang, 'to_return')}</div></div>
+        {s && <div className="stat"><div className="v">{s.profit.deliveryRate}%</div><div className="l">{t(lang, 'delivery_rate')}</div></div>}
+        {s && s.profit.netProfit !== undefined && <div className="stat"><div className="v">{mad(s.profit.netProfit)}</div><div className="l">{t(lang, 'net_profit')}</div></div>}
       </div>
+      {data.finance && (
+        <div className="stats-grid" style={{ marginTop: 10 }}>
+          <div className="stat"><div className="v">{mad(data.finance.balances.sellerDue)}</div><div className="l">{t(lang, 'seller_due')}</div></div>
+          <div className="stat"><div className="v">{mad(data.finance.balances.outstanding)}</div><div className="l">{t(lang, 'outstanding')}</div></div>
+          <div className="stat"><div className="v">{mad(data.finance.balances.discrepancies)}</div><div className="l">{t(lang, 'discrepancies')}</div></div>
+          {s && s.dashboard && <div className="stat"><div className="v">{s.dashboard.totalOrders}</div><div className="l">{t(lang, 'orders')}</div></div>}
+        </div>
+      )}
       {s && s.lowStock.length > 0 && (
         <div className="alert">Stock faible: {s.lowStock.map((p) => `${p.name} (${p.available})`).join(' · ')}</div>
       )}
-      <h2>Actions rapides</h2>
+      <h2>{t(lang, 'quick_actions')}</h2>
       <div className="row">
         {user.role === 'vendeur' && <button className="btn primary big" onClick={() => setView('confirmer')}>📞 Confirmer ({data.queue.length})</button>}
-        <button className="btn big" onClick={() => setView('scanner')}>📷 Scanner un ticket</button>
+        <button className="btn big" onClick={() => setView('scanner')}>📷 {t(lang, 'scan_ticket')}</button>
         <button className="btn big" onClick={() => setView('commandes')}>📦 {user.role === 'livreur' ? 'Mes livraisons' : 'Commandes'}</button>
-        <button className="btn big" onClick={() => setView('cash')}>💵 Cash du jour</button>
+        <button className="btn big" onClick={() => setView('cash')}>💵 {t(lang, 'cash_day')}</button>
       </div>
-      <h2>Dernières commandes</h2>
+      <h2>{t(lang, 'last_orders')}</h2>
       {data.orders.slice(0, 5).map((o) => <OrderCard key={o._id} ctx={ctx} order={o} />)}
       {!data.orders.length && <p className="hint">Aucune commande. Crée un produit puis une commande, ou lance le seed démo.</p>}
     </div>
@@ -249,6 +268,7 @@ function Orders({ ctx }) {
   const [form, setForm] = useState({
     name: '', phone: '', phone2: '', city: '', address: '', landmark: '',
     source: 'whatsapp', deliveryFee: '', carrier: '', awb: '',
+    providerName: '', providerService: '', shipmentRef: '', trackingRef: '', providerFee: '',
   });
   const [lines, setLines] = useState([{ productId: '', qty: 1 }]);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
@@ -265,6 +285,9 @@ function Orders({ ctx }) {
         body: {
           client: { name: form.name, phone: form.phone, phone2: form.phone2, city: form.city, address: form.address, landmark: form.landmark },
           source: form.source, carrier: form.carrier, awb: form.awb,
+          providerName: form.providerName || form.carrier, providerService: form.providerService,
+          shipmentRef: form.shipmentRef, trackingRef: form.trackingRef || form.awb,
+          providerFee: form.providerFee === '' ? null : Number(form.providerFee),
           deliveryFee: form.deliveryFee === '' ? null : Number(form.deliveryFee),
           items,
         },
@@ -290,7 +313,10 @@ function Orders({ ctx }) {
             <div><label>Nom client *</label><input value={form.name} onChange={set('name')} required /></div>
             <div><label>Téléphone * (06/07)</label><input value={form.phone} onChange={set('phone')} required placeholder="0612345678" /></div>
             <div><label>2e téléphone</label><input value={form.phone2} onChange={set('phone2')} /></div>
-            <div><label>Ville *</label><input value={form.city} onChange={set('city')} required placeholder="Nador" /></div>
+            <div><label>Ville *</label>
+              <input value={form.city} onChange={set('city')} required placeholder="Nador" list="moroccan-cities" />
+              <datalist id="moroccan-cities">{MOROCCAN_CITIES.map((c) => <option key={c} value={c} />)}</datalist>
+            </div>
             <div><label>Adresse</label><input value={form.address} onChange={set('address')} placeholder="Quartier, rue…" /></div>
             <div><label>Repère (landmark)</label><input value={form.landmark} onChange={set('landmark')} placeholder="Près du marché" /></div>
             <div><label>Source</label>
@@ -304,7 +330,18 @@ function Orders({ ctx }) {
                 {(data.settings.carriers || []).map((c) => <option key={c} value={c}>{c}</option>)}
               </select></div>
             <div><label>Suivi AWB</label><input value={form.awb} onChange={set('awb')} /></div>
+            <div><label>Prestataire externe (optionnel)</label>
+              <select value={form.providerName} onChange={set('providerName')}>
+                <option value="">— Livreur propre —</option>
+                {(data.settings.providers || []).map((pr) => <option key={pr.name} value={pr.name}>{pr.name}</option>)}
+                {(data.settings.carriers || []).map((c) => <option key={c} value={c}>{c}</option>)}
+              </select></div>
+            <div><label>Service prestataire</label><input value={form.providerService} onChange={set('providerService')} placeholder="Standard / Express" /></div>
+            <div><label>Référence envoi</label><input value={form.shipmentRef} onChange={set('shipmentRef')} /></div>
+            <div><label>Référence suivi</label><input value={form.trackingRef} onChange={set('trackingRef')} /></div>
+            <div><label>Frais prestataire MAD</label><input type="number" value={form.providerFee} onChange={set('providerFee')} /></div>
           </div>
+          <p className="hint">Prestataire externe = enregistrement seulement. Aucune API transporteur n'est connectée; tu saisis ce que la société rapporte.</p>
           <label>Produits (ou scanne le code PRD dans Scanner)</label>
           {lines.map((line, i) => (
             <div className="row" key={i}>
@@ -372,6 +409,14 @@ function OrderDetail({ ctx, order }) {
           Source: {SOURCES[order.source] || order.source}
           {order.carrier ? ` · Transporteur: ${order.carrier}` : ''}
           {order.awb ? ` · AWB: ${order.awb}` : ''}
+          {order.providerName ? <><br />Prestataire: {order.providerName}
+            {order.providerService ? ` (${order.providerService})` : ''}
+            {order.shipmentRef ? ` · envoi ${order.shipmentRef}` : ''}
+            {order.trackingRef ? ` · suivi ${order.trackingRef}` : ''}
+            {order.providerFee != null ? ` · frais ${mad(order.providerFee)}` : ''}
+            {order.providerStatus ? ` · statut rapporté: ${order.providerStatus}` : ''}
+            {order.providerReportedCash != null ? ` · cash rapporté: ${mad(order.providerReportedCash)}` : ''}
+          </> : ''}
         </p>
         {order.items.map((i, idx) => (
           <div className="spread" key={idx}><span>{i.name} {i.variant} x{i.qty}</span><span>{mad(i.unitPrice * i.qty)}</span></div>
@@ -436,7 +481,7 @@ function OrderDetail({ ctx, order }) {
             </button>
           </div>
         )}
-        {user.role === 'vendeur' && !['livree', 'retour_recue', 'annulee'].includes(order.status) && (
+        {user.role === 'vendeur' && (
           <AssignPanel key={order._id} ctx={ctx} order={order} />
         )}
       </div>
@@ -459,10 +504,24 @@ function AssignPanel({ ctx, order }) {
   const [livreurId, setLivreurId] = useState(order.livreurId || '');
   const [carrier, setCarrier] = useState(order.carrier || '');
   const [awb, setAwb] = useState(order.awb || '');
+  const [providerStatus, setProviderStatus] = useState(order.providerStatus || '');
+  const [providerReportedCash, setProviderReportedCash] = useState(
+    order.providerReportedCash == null ? '' : order.providerReportedCash);
+  const terminal = ['livree', 'retour_recue', 'annulee'].includes(order.status);
   async function save() {
     try {
-      await api(`/orders/${order._id}`, { method: 'PATCH', body: { livreurId: livreurId || null, carrier, awb } });
-      setNotice('Assignation enregistrée.'); await reload();
+      const body = terminal
+        ? { providerStatus, providerReportedCash: providerReportedCash === '' ? null : Number(providerReportedCash) }
+        : {
+            livreurId: livreurId || null, carrier, awb,
+            providerName: carrier, trackingRef: awb, providerStatus,
+            providerReportedCash: providerReportedCash === '' ? null : Number(providerReportedCash),
+          };
+      const r = await api(`/orders/${order._id}`, { method: 'PATCH', body });
+      setNotice(r.providerDiscrepancy
+        ? `Enregistré. ⚠ Écart prestataire: ${r.providerDiscrepancy} MAD (dû attendu ${r.providerExpectedDue} MAD).`
+        : 'Assignation / prestataire enregistré.');
+      await reload();
     } catch (e) { setError(e.message); }
   }
   return (
@@ -478,8 +537,15 @@ function AssignPanel({ ctx, order }) {
           {(data.settings.carriers || []).map((c) => <option key={c} value={c}>{c}</option>)}
         </select>
         <input style={{ flex: 1 }} placeholder="AWB / suivi" value={awb} onChange={(e) => setAwb(e.target.value)} />
+      </div>
+      <div className="row" style={{ marginTop: 8 }}>
+        <input style={{ flex: 1 }} placeholder="Statut rapporté par le prestataire" value={providerStatus}
+          onChange={(e) => setProviderStatus(e.target.value)} />
+        <input style={{ flex: 1 }} type="number" placeholder="Cash rapporté par le prestataire (MAD)"
+          value={providerReportedCash} onChange={(e) => setProviderReportedCash(e.target.value)} />
         <button className="btn" onClick={save}>Enregistrer</button>
       </div>
+      <p className="hint">Enregistrement seulement: aucune API transporteur connectée. Un écart avec le dû vendeur crée une écriture d'écart dans Finance.</p>
     </div>
   );
 }
@@ -488,6 +554,8 @@ function Products({ ctx }) {
   const { data, reload, setError, setNotice, setPrintTicket } = ctx;
   const [form, setForm] = useState({ name: '', variant: '', price: '', costPrice: '', stock: '', ean: '', photoUrl: '' });
   const [editing, setEditing] = useState(null);
+  const [historyFor, setHistoryFor] = useState(null);
+  const [movements, setMovements] = useState([]);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
   async function create(e) {
     e.preventDefault();
@@ -511,6 +579,12 @@ function Products({ ctx }) {
     if (!window.confirm(`Supprimer ${p.name} (${p.barcode})?`)) return;
     try { await api(`/products/${p._id}`, { method: 'DELETE' }); setNotice('Produit supprimé.'); await reload(); }
     catch (e) { setError(e.message); }
+  }
+  async function showHistory(p) {
+    try {
+      const d = await api(`/products/${p._id}/history`);
+      setMovements(d.movements); setHistoryFor(historyFor === p._id ? null : p._id);
+    } catch (e) { setError(e.message); }
   }
   async function stock(p, delta) {
     try { await api(`/products/${p._id}/stock`, { method: 'POST', body: { delta } }); await reload(); }
@@ -546,9 +620,21 @@ function Products({ ctx }) {
               <button className="btn" onClick={() => stock(p, 10)}>+10</button>
               <button className="btn" onClick={() => stock(p, -1)}>−1</button>
               <button className="btn" onClick={() => setPrintTicket(<ProductTicket product={p} />)}>🖨 Étiquette</button>
+              <button className="btn" onClick={() => showHistory(p)}>Historique stock</button>
               <button className="btn" onClick={() => edit(p)}>✏ Modifier</button>
               <button className="btn danger" onClick={() => remove(p)}>Supprimer</button>
             </div>
+            {historyFor === p._id && (
+              <div className="events">
+                {movements.map((m) => (
+                  <div key={m._id}><strong>{m.type}</strong> {m.stockDelta ? `stock ${m.stockDelta > 0 ? '+' : ''}${m.stockDelta}` : ''}
+                    {m.reservedDelta ? ` · réservé ${m.reservedDelta > 0 ? '+' : ''}${m.reservedDelta}` : ''}
+                    {m.orderNumber ? ` · ${m.orderNumber}` : ''}<br />
+                    <span className="muted">{new Date(m.createdAt).toLocaleString('fr-MA')} · stock après: {m.stockAfter} · {m.note}</span></div>
+                ))}
+                {!movements.length && <p className="hint">Aucun mouvement enregistré.</p>}
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -699,7 +785,7 @@ function Cash({ ctx }) {
         <div className="stat"><div className="v">{report.deliveredCount}</div><div className="l">Livrées</div></div>
         <div className="stat"><div className="v">{mad(report.collected)}</div><div className="l">Cash collecté</div></div>
         <div className="stat"><div className="v">{mad(report.commission)}</div><div className="l">Commission livreur</div></div>
-        <div className="stat"><div className="v">{mad(report.toReturn)}</div><div className="l">À remettre au vendeur</div></div>
+        <div className="stat"><div className="v">{mad(report.toReturn)}</div><div className="l">{t(lang, 'to_return')}</div></div>
         <div className="stat"><div className="v">{report.returnsToBringBack}</div><div className="l">Retours à rapporter</div></div>
       </div>
       <p className="hint">Formule: à remettre = collecté − commission. Exemple recette: 418 − 40 = 378 MAD.</p>
@@ -730,9 +816,9 @@ function Stats({ ctx }) {
     <div>
       <h1>📊 Statistiques & profit réel</h1>
       <div className="stats-grid">
-        {p.netProfit !== undefined && <div className="stat"><div className="v">{mad(p.netProfit)}</div><div className="l">Profit net estimé</div></div>}
+        {p.netProfit !== undefined && <div className="stat"><div className="v">{mad(p.netProfit)}</div><div className="l">{t(lang, 'net_profit')}</div></div>}
         <div className="stat"><div className="v">{mad(p.collected)}</div><div className="l">Encaissé</div></div>
-        <div className="stat"><div className="v">{p.deliveryRate}%</div><div className="l">Taux de livraison</div></div>
+        <div className="stat"><div className="v">{p.deliveryRate}%</div><div className="l">{t(lang, 'delivery_rate')}</div></div>
         <div className="stat"><div className="v">{p.refusalRate}%</div><div className="l">Taux de refus</div></div>
         <div className="stat"><div className="v">{mad(p.costPerCollectedOrder)}</div><div className="l">Coût par commande encaissée</div></div>
       </div>
@@ -775,6 +861,168 @@ function Stats({ ctx }) {
   );
 }
 
+
+const LEDGER_LABELS = {
+  cod_expected: 'COD attendu', cash_collected: 'Cash collecté', delivery_fee: 'Frais livraison',
+  commission: 'Commission', seller_due: 'Dû au vendeur', cash_handover: 'Remise rapportée',
+  settlement_recorded: 'Règlement enregistré', correction: 'Correction', discrepancy: 'Écart',
+};
+
+function Finance({ ctx }) {
+  const { data, user, reload, setError, setNotice } = ctx;
+  const [handover, setHandover] = useState({ livreurId: '', amount: '', note: '' });
+  const [confirmAmounts, setConfirmAmounts] = useState({});
+  const [correction, setCorrection] = useState({ amount: '', reason: '' });
+  const [settlement, setSettlement] = useState({ amount: '', providerName: '', note: '' });
+  const finance = data.finance;
+  if (!finance) return <p>Chargement…</p>;
+  const b = finance.balances;
+
+  async function act(fn, msg) {
+    try { const r = await fn(); setNotice(typeof msg === 'function' ? msg(r) : msg); await reload(); }
+    catch (e) { setError(e.message); }
+  }
+
+  return (
+    <div>
+      <h1>🧾 Finance — registre & réconciliation</h1>
+      <p className="hint">
+        Wassel <strong>enregistre et réconcilie</strong> l'argent: il ne détient aucun fonds,
+        n'a pas de portefeuille et ne transfère rien. Chaque écriture est définitive;
+        une erreur se corrige par une nouvelle écriture de correction.
+      </p>
+      <div className="stats-grid">
+        <div className="stat"><div className="v">{mad(b.expected)}</div><div className="l">COD attendu</div></div>
+        <div className="stat"><div className="v">{mad(b.collected)}</div><div className="l">Cash collecté</div></div>
+        <div className="stat"><div className="v">{mad(b.commissions)}</div><div className="l">Commissions</div></div>
+        <div className="stat"><div className="v">{mad(b.sellerDue)}</div><div className="l">Dû au vendeur</div></div>
+        <div className="stat"><div className="v">{mad(b.reported)}</div><div className="l">Remises rapportées</div></div>
+        <div className="stat"><div className="v">{mad(b.confirmedHandovers)}</div><div className="l">Remises confirmées</div></div>
+        <div className="stat"><div className="v">{mad(b.settlements)}</div><div className="l">Règlements prestataires</div></div>
+        <div className="stat"><div className="v">{mad(b.discrepancies)}</div><div className="l">Écarts</div></div>
+        <div className="stat"><div className="v">{mad(b.outstanding)}</div><div className="l">En attente de remise</div></div>
+      </div>
+
+      {user.role === 'vendeur' && finance.outstandingByLivreur.length > 0 && (
+        <div className="card">
+          <h2>Cash en attente par livreur</h2>
+          {finance.outstandingByLivreur.map((x) => (
+            <div className="spread" key={x.livreurId}>
+              <span>{x.livreurName || x.livreurId}</span>
+              <span>dû {mad(x.sellerDue)} · confirmé {mad(x.confirmedHandovers)} · <strong>reste {mad(x.outstanding)}</strong></span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="card">
+        <h2>{user.role === 'livreur' ? 'Rapporter ma remise de cash' : 'Enregistrer une remise rapportée'}</h2>
+        <div className="row">
+          {user.role === 'vendeur' && (
+            <select style={{ flex: 1 }} value={handover.livreurId}
+              onChange={(e) => setHandover({ ...handover, livreurId: e.target.value })}>
+              <option value="">Choisir le livreur…</option>
+              {data.livreurs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            </select>
+          )}
+          <input style={{ flex: 1 }} type="number" placeholder="Montant remis (MAD)" value={handover.amount}
+            onChange={(e) => setHandover({ ...handover, amount: e.target.value })} />
+          <input style={{ flex: 1 }} placeholder="Note" value={handover.note}
+            onChange={(e) => setHandover({ ...handover, note: e.target.value })} />
+          <button className="btn primary" onClick={() => act(
+            () => api('/finance/handovers', {
+              method: 'POST',
+              body: { livreurId: handover.livreurId || undefined, amount: Number(handover.amount), note: handover.note },
+            }),
+            'Remise rapportée. Le vendeur doit confirmer le montant reçu.')}>
+            Rapporter la remise
+          </button>
+        </div>
+        {(data.handovers || []).map((h) => (
+          <div className="spread" key={h._id} style={{ marginTop: 8 }}>
+            <span>
+              {new Date(h.createdAt).toLocaleString('fr-MA')} · rapporté {mad(h.amountReported)}
+              {h.amountConfirmed != null ? ` · confirmé ${mad(h.amountConfirmed)}` : ''}
+              {' '}· <span className="badge">{h.status}</span>
+            </span>
+            {user.role === 'vendeur' && h.status === 'reported' && (
+              <span className="row">
+                <input style={{ width: 140 }} type="number" placeholder="Reçu (MAD)"
+                  value={confirmAmounts[h._id] ?? h.amountReported}
+                  onChange={(e) => setConfirmAmounts({ ...confirmAmounts, [h._id]: e.target.value })} />
+                <button className="btn primary" onClick={() => act(
+                  () => api(`/finance/handovers/${h._id}/confirm`, {
+                    method: 'POST',
+                    body: { amount: Number(confirmAmounts[h._id] ?? h.amountReported) },
+                  }),
+                  (r) => r.discrepancy
+                    ? `Confirmé avec écart de ${r.discrepancy} MAD (écriture d'écart créée).`
+                    : 'Remise confirmée ✅')}>
+                  Confirmer reçu
+                </button>
+              </span>
+            )}
+          </div>
+        ))}
+        {!(data.handovers || []).length && <p className="hint">Aucune remise pour le moment.</p>}
+      </div>
+
+      {user.role === 'vendeur' && (
+        <div className="card">
+          <h2>Règlement prestataire reçu (hors Wassel)</h2>
+          <div className="row">
+            <input style={{ flex: 1 }} type="number" placeholder="Montant reçu (MAD)" value={settlement.amount}
+              onChange={(e) => setSettlement({ ...settlement, amount: e.target.value })} />
+            <input style={{ flex: 1 }} placeholder="Prestataire (Sendit, Amana…)" value={settlement.providerName}
+              onChange={(e) => setSettlement({ ...settlement, providerName: e.target.value })} />
+            <input style={{ flex: 1 }} placeholder="Note" value={settlement.note}
+              onChange={(e) => setSettlement({ ...settlement, note: e.target.value })} />
+            <button className="btn" onClick={() => act(
+              () => api('/finance/settlements', {
+                method: 'POST',
+                body: { amount: Number(settlement.amount), providerName: settlement.providerName, note: settlement.note },
+              }),
+              'Règlement enregistré (argent reçu hors Wassel).')}>
+              Enregistrer
+            </button>
+          </div>
+          <h2>Correction (nouvelle écriture, raison obligatoire)</h2>
+          <div className="row">
+            <input style={{ flex: 1 }} type="number" placeholder="Montant signé (ex: -20)" value={correction.amount}
+              onChange={(e) => setCorrection({ ...correction, amount: e.target.value })} />
+            <input style={{ flex: 2 }} placeholder="Raison de la correction" value={correction.reason}
+              onChange={(e) => setCorrection({ ...correction, reason: e.target.value })} />
+            <button className="btn warn" onClick={() => act(
+              () => api('/finance/corrections', {
+                method: 'POST',
+                body: { amount: Number(correction.amount), reason: correction.reason },
+              }),
+              'Correction enregistrée comme nouvelle écriture.')}>
+              Ajouter la correction
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="card">
+        <h2>Registre (50 dernières écritures)</h2>
+        {(data.ledger || []).map((e) => (
+          <div className="spread" key={e._id} style={{ alignItems: 'flex-start' }}>
+            <span>
+              <strong>{LEDGER_LABELS[e.type] || e.type}</strong>
+              {e.orderNumber ? ` · ${e.orderNumber}` : ''}
+              {e.providerName ? ` · ${e.providerName}` : ''}<br />
+              <span className="muted">{new Date(e.createdAt).toLocaleString('fr-MA')} · {e.note}</span>
+            </span>
+            <strong>{mad(e.amount)}</strong>
+          </div>
+        ))}
+        {!(data.ledger || []).length && <p className="hint">Aucune écriture. Livre une commande pour voir le registre se remplir.</p>}
+      </div>
+    </div>
+  );
+}
+
 function SettingsView({ ctx }) {
   const { data, reload, setError, setNotice } = ctx;
   const s = data.settings || {};
@@ -789,6 +1037,7 @@ function SettingsView({ ctx }) {
       codFeePercent: s.codFeePercent ?? 0, lowStockThreshold: s.lowStockThreshold ?? 5,
       cityFeesText: (s.cityFees || []).map((c) => `${c.city}:${c.fee}`).join('\n'),
       carriersText: (s.carriers || []).join('\n'),
+      providersText: (s.providers || []).map((pr) => `${pr.name}|${pr.service || ''}|${pr.defaultFee ?? ''}`).join('\n'),
     });
   }, [data.settings]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!form) return <p>Chargement…</p>;
@@ -809,6 +1058,10 @@ function SettingsView({ ctx }) {
             return { city: (city || '').trim(), fee: Number(fee) || 0 };
           }),
           carriers: form.carriersText.split('\n').map((c) => c.trim()).filter(Boolean),
+          providers: form.providersText.split('\n').filter(Boolean).map((line) => {
+            const [name, service, fee] = line.split('|');
+            return { name: (name || '').trim(), service: (service || '').trim(), defaultFee: fee ? Number(fee) : null };
+          }),
         },
       });
       setNotice('Réglages enregistrés ✅'); await reload();
@@ -853,6 +1106,8 @@ function SettingsView({ ctx }) {
         <textarea rows="4" value={form.cityFeesText} onChange={set('cityFeesText')} placeholder={'Nador:20\nCasablanca:29'} />
         <label>Transporteurs (un par ligne)</label>
         <textarea rows="4" value={form.carriersText} onChange={set('carriersText')} />
+        <label>Prestataires externes (Nom|Service|Frais par défaut, un par ligne) — enregistrement seulement, aucune API connectée</label>
+        <textarea rows="3" value={form.providersText} onChange={set('providersText')} placeholder={'Sendit|Standard|29\nAmana|Express|35'} />
         <button className="btn primary big">Enregistrer</button>
       </form>
 
@@ -882,7 +1137,7 @@ function SettingsView({ ctx }) {
         </p>
         <div className="row">
           <input style={{ flex: 2 }} type="file" accept=".csv,text/csv" onChange={importCsv} />
-          <button className="btn" onClick={() => downloadCsv().catch((e) => setError(e.message))}>⬇ Exporter les commandes CSV</button>
+          <button className="btn" onClick={() => downloadCsv('/orders/export.csv', 'wassel-commandes.csv').catch((e) => setError(e.message))}>⬇ Exporter les commandes CSV</button>
         </div>
         {importReport && (
           <div>

@@ -1,6 +1,7 @@
 'use strict';
 const express = require('express');
-const { Order, Product, Settings, CashConfirmation, User } = require('../models');
+const { Order, Product, Settings, CashConfirmation, User, Organization } = require('../models');
+const ledger = require('../services/ledger');
 const { requireAuth, requireRole, sellerIdOf } = require('../middleware/auth');
 const { wrap } = require('../utils/http');
 const { DomainError, cashReport, profitReport } = require('../utils/domain');
@@ -138,9 +139,26 @@ router.put('/settings', requireRole('vendeur'), wrap(async (req, res) => {
     }
     update.carriers = b.carriers.map((c) => v.str(c, { field: 'Transporteur', required: true, max: 60 }));
   }
+  if (b.providers !== undefined) {
+    if (!Array.isArray(b.providers) || b.providers.length > 50) {
+      throw new DomainError(400, 'Prestataires: liste de 50 max.');
+    }
+    update.providers = b.providers.map((pr) => ({
+      name: v.str(pr && pr.name, { field: 'Prestataire', required: true, max: 60 }),
+      service: v.str(pr && pr.service, { field: 'Service', max: 60 }),
+      defaultFee: pr && pr.defaultFee !== '' && pr.defaultFee != null
+        ? v.num(pr.defaultFee, { field: 'Frais par défaut', required: true, max: 100000 }) : null,
+    }));
+  }
   const settings = await Settings.findOneAndUpdate(
     { sellerId: req.user.id }, { $set: update }, { new: true, upsert: true, runValidators: true }
   );
+  // Keep the seller organization name in sync with the shop name.
+  if (update.shopName) {
+    await Organization.updateOne(
+      { ownerId: req.user.id, type: 'seller' }, { $set: { name: update.shopName } }
+    );
+  }
   res.json({ settings });
 }));
 
@@ -206,7 +224,64 @@ router.get('/stats/summary', wrap(async (req, res) => {
     deliveryRate: profit.deliveryRate,
     refusalRate: profit.refusalRate,
   };
-  res.json({ profit: publicProfit, byStatus, bySource, bestProducts, alerts, lowStock, cashByDay });
+  // Dashboard metrics from real data (counts via DB, money via ledger).
+  const countFilter = { sellerId };
+  if (req.user.role === 'livreur') countFilter.livreurId = req.user.id;
+  const statusCounts = await Order.aggregate([
+    { $match: { sellerId: new (require('mongoose').Types.ObjectId)(sellerId),
+      ...(req.user.role === 'livreur'
+        ? { livreurId: new (require('mongoose').Types.ObjectId)(req.user.id) } : {}) } },
+    { $group: { _id: '$status', n: { $sum: 1 } } },
+  ]);
+  const counts = {};
+  for (const row of statusCounts) counts[row._id] = row.n;
+  const totalOrders = Object.values(counts).reduce((a, n) => a + n, 0);
+  const deliveredN = counts.livree || 0;
+  const refusedN = (counts.refusee || 0) + (counts.retour_recue || 0);
+  const finance = req.user.role === 'vendeur'
+    ? await ledger.balancesFor(sellerId)
+    : await ledger.balancesFor(sellerId, req.user.id);
+  const stockOverview = {
+    products: products.length,
+    unitsInStock: products.reduce((a, pr) => a + pr.stock, 0),
+    unitsReserved: products.reduce((a, pr) => a + pr.reserved, 0),
+    unitsAvailable: products.reduce((a, pr) => a + Math.max(0, pr.stock - pr.reserved), 0),
+    lowStockCount: lowStock.length,
+  };
+  const dashboard = {
+    totalOrders,
+    pendingOrders: (counts.nouvelle || 0) + (counts.injoignable || 0)
+      + (counts.confirmee || 0) + (counts.preparee || 0) + (counts.en_livraison || 0),
+    deliveredOrders: deliveredN,
+    refusedOrders: counts.refusee || 0,
+    returnedOrders: counts.retour_recue || 0,
+    deliverySuccessRate: (deliveredN + refusedN)
+      ? Math.round((deliveredN / (deliveredN + refusedN)) * 1000) / 10 : 0,
+    cashCollected: finance.collected,
+    deliveryFees: finance.deliveryFees,
+    commissions: finance.commissions,
+    sellerDue: finance.sellerDue,
+    discrepancies: finance.discrepancies,
+    outstandingCash: finance.outstanding,
+    stock: stockOverview,
+  };
+  // Livreur daily summary (today, Casablanca) + assigned count.
+  let livreurSummary = null;
+  if (req.user.role === 'livreur') {
+    const today = await cashForDay(req);
+    livreurSummary = {
+      assigned: (counts.en_livraison || 0) + (counts.preparee || 0),
+      deliveredToday: today.deliveredCount,
+      collectedToday: today.collected,
+      commissionToday: today.commission,
+      toReturnToday: today.toReturn,
+      outstandingCash: finance.outstanding,
+    };
+  }
+  res.json({
+    profit: publicProfit, byStatus, bySource, bestProducts, alerts, lowStock,
+    cashByDay, dashboard, finance, livreurSummary,
+  });
 }));
 
 module.exports = router;

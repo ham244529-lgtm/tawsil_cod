@@ -8,7 +8,12 @@
 require('dotenv').config();
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
-const { User, Product, Order, Settings, CashConfirmation, Counter } = require('./models');
+const {
+  User, Product, Order, Settings, CashConfirmation, Counter,
+  Organization, Membership, LedgerEntry, Handover, StockMovement,
+} = require('./models');
+const { ensureOrgForUser } = require('./services/org');
+const ledger = require('./services/ledger');
 const { connectDb } = require('./config/db');
 
 const VENDEUR_EMAIL = process.env.SEED_VENDEUR_EMAIL || 'demo@wassel.ma';
@@ -37,6 +42,14 @@ async function main() {
     await Product.deleteMany({ sellerId: vendeur._id });
     await Settings.deleteMany({ sellerId: vendeur._id });
     await CashConfirmation.deleteMany({ sellerId: vendeur._id });
+    await LedgerEntry.collection.deleteMany({ sellerId: vendeur._id }); // demo reset only; API has no delete path
+    await Handover.deleteMany({ sellerId: vendeur._id });
+    await StockMovement.deleteMany({ sellerId: vendeur._id });
+    const oldOrg = await Organization.findOne({ ownerId: vendeur._id, type: 'seller' });
+    if (oldOrg) {
+      await Membership.deleteMany({ orgId: oldOrg._id });
+      await Organization.deleteOne({ _id: oldOrg._id });
+    }
     await Counter.deleteMany({ key: new RegExp(`^${vendeur._id}:`) });
     await User.deleteMany({ sellerId: vendeur._id });
     await User.deleteOne({ _id: vendeur._id });
@@ -61,6 +74,9 @@ async function main() {
       { city: 'Berkane', fee: 20 }, { city: 'Casablanca', fee: 29 },
     ],
   });
+
+  await ensureOrgForUser(vendeur);
+  await ensureOrgForUser(livreur);
 
   const demoProducts = [
     ['Démo — Chaussures Running', '42 · Noir', 249, 120, 14],
@@ -97,7 +113,7 @@ async function main() {
     if (steps.includes('preparee')) { p.stock -= qty; }
     else if (steps.includes('confirmee')) { p.reserved += qty; }
     await p.save();
-    await Order.create({
+    const createdOrder = await Order.create({
       sellerId: vendeur._id,
       livreurId: ['en_livraison', 'livree'].includes(finalStatus) ? livreur._id : null,
       number: `WSL-${year}-${String(i + 1).padStart(6, '0')}`,
@@ -119,6 +135,17 @@ async function main() {
     });
   }
   await Counter.create({ key: `${vendeur._id}:order`, seq: 5 });
+  // Demo ledger + stock history so Finance/History screens have real entries.
+  for (const p of products) {
+    await ledger.postStockMovement({
+      sellerId: vendeur._id, productId: p._id, type: 'create', qty: p.stock,
+      stockDelta: p.stock, reservedDelta: 0, stockAfter: p.stock, reservedAfter: p.reserved,
+      idempotencyKey: `product:${p._id}:create`, createdBy: vendeur._id,
+      note: 'Stock initial (démo)',
+    });
+  }
+  const deliveredDemo = await Order.findOne({ sellerId: vendeur._id, status: 'livree' });
+  if (deliveredDemo) await ledger.postDelivery(deliveredDemo, vendeur._id);
 
   console.log('[seed] Démo créée (mot de passe = SEED_PASSWORD de ton .env, non affiché):');
   console.log(`  Vendeur: ${VENDEUR_EMAIL}`);

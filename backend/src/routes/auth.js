@@ -7,6 +7,7 @@ const { wrap, publicUser } = require('../utils/http');
 const { DomainError } = require('../utils/domain');
 const v = require('../utils/validate');
 const { rateLimit } = require('../utils/rateLimit');
+const { ensureOrgForUser, ensureSellerOrg, ensureMembership, publicOrg } = require('../services/org');
 
 const router = express.Router();
 
@@ -41,7 +42,11 @@ router.post('/register', registerLimit, wrap(async (req, res) => {
     await User.deleteOne({ _id: user._id }); // no orphan account without settings
     throw err;
   }
-  res.status(201).json({ token: signToken(user), user: publicUser(user) });
+  const { organization, membership } = await ensureOrgForUser(user);
+  res.status(201).json({
+    token: signToken(user), user: publicUser(user),
+    organization: publicOrg(organization, membership),
+  });
 }));
 
 router.post('/login', loginLimit, wrap(async (req, res) => {
@@ -51,13 +56,18 @@ router.post('/login', loginLimit, wrap(async (req, res) => {
   const user = email ? await User.findOne({ email }) : null;
   const ok = await bcrypt.compare(password, user ? user.passwordHash : DUMMY_HASH);
   if (!user || !ok) throw new DomainError(401, 'Email ou mot de passe incorrect.');
-  res.json({ token: signToken(user), user: publicUser(user) });
+  const { organization, membership } = await ensureOrgForUser(user); // lazy backfill
+  res.json({
+    token: signToken(user), user: publicUser(user),
+    organization: publicOrg(organization, membership),
+  });
 }));
 
 router.get('/me', requireAuth, wrap(async (req, res) => {
   const user = await User.findById(req.user.id);
   if (!user) throw new DomainError(404, 'Utilisateur introuvable.');
-  res.json({ user: publicUser(user) });
+  const { organization, membership } = await ensureOrgForUser(user); // lazy backfill
+  res.json({ user: publicUser(user), organization: publicOrg(organization, membership) });
 }));
 
 /** Vendeur creates a livreur account attached to his shop. */
@@ -77,6 +87,9 @@ router.post('/livreurs', requireAuth, requireRole('vendeur'), wrap(async (req, r
     commissionPerDelivery,
     passwordHash: await bcrypt.hash(password, 10),
   });
+  const seller = await User.findById(req.user.id).select('name role');
+  const org = await ensureSellerOrg(seller);
+  await ensureMembership(livreur._id, org._id, 'livreur');
   res.status(201).json({ user: publicUser(livreur) });
 }));
 

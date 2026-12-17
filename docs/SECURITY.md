@@ -108,3 +108,28 @@ adresse, historique de refus). Principes appliqués et à maintenir:
 - [ ] Logs 500/401/429 surveillés; alertes en place
 - [ ] Anciens index globaux supprimés si base créée avant les index par vendeur
 - [ ] Durée de conservation des données clients définie et appliquée
+
+
+## Phase 1 — registre financier & organisations
+
+- Écritures du registre **immuables**: aucune route de modification/suppression,
+  et le modèle refuse update/delete. Une erreur = nouvelle écriture de
+  correction avec raison obligatoire (vendeur uniquement).
+- Clés d'idempotence uniques sur les écritures (commande+événement), les
+  remises et les mouvements de stock: double scan, retry concurrent ou
+  future synchronisation hors-ligne ne peuvent pas doubler le cash.
+- Les index uniques sont construits à la connexion MongoDB, avant de servir
+  le trafic (sinon la protection d'idempotence n'existe pas encore).
+- Remise de cash en deux temps: le livreur rapporte, le vendeur confirme le
+  reçu; un livreur ne peut jamais confirmer sa propre remise. Seul le
+  montant confirmé réduit le cash en attente; tout écart crée une écriture.
+- Un livreur ne voit que ses propres écritures/soldes; les corrections et
+  règlements sont réservés au vendeur; écritures finance limitées en débit.
+- Organisations/membres: l'isolation reste appliquée par `sellerId` sur
+  chaque requête; l'organisation est la clé multi-tenant future.
+- Wassel enregistre et réconcilie l'argent; il ne détient aucun fonds,
+  n'opère aucun portefeuille et n'exécute aucun transfert.
+- Rétention: commandes et registre sont des pièces de gestion (à conserver
+  pour comptabilité/litiges); données de contact client supprimables ou
+  anonymisables sur demande quand la loi le permet. Avis CNDP recommandé
+  avant lancement public.

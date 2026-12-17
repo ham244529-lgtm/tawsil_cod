@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  assertTransition, cashReport, riskScore, profitReport,
+  assertTransition, cashReport, riskScore, profitReport, ledgerBalances,
   isValidMoroccanPhone, normalizePhone, parseCsv, toCsv,
 } = require('../src/utils/domain');
 
@@ -130,4 +130,37 @@ test('csv fingerprint: stable for same row, different for different row', () => 
   const c = importFingerprint(['0612345678', 'PRD-000001', 2, 'Sara', 'Oujda', 20]);
   assert.equal(a, b);
   assert.notEqual(a, c);
+});
+
+
+test('ledger balances: 269 + 249 = 518, commission 40, due 478, handover settles', () => {
+  const entries = [
+    { type: 'cod_expected', amount: 269 }, { type: 'cash_collected', amount: 269 },
+    { type: 'commission', amount: 20 }, { type: 'seller_due', amount: 249 },
+    { type: 'cod_expected', amount: 249 }, { type: 'cash_collected', amount: 249 },
+    { type: 'commission', amount: 20 }, { type: 'seller_due', amount: 229 },
+    { type: 'cash_handover', amount: 478 },
+  ];
+  let bal = ledgerBalances(entries);
+  assert.equal(bal.expected, 518);
+  assert.equal(bal.collected, 518);
+  assert.equal(bal.commissions, 40);
+  assert.equal(bal.sellerDue, 478);
+  assert.equal(bal.reported, 478);
+  assert.equal(bal.outstanding, 478, 'reported is not confirmed');
+  bal = ledgerBalances([...entries,
+    { type: 'settlement_recorded', amount: 460, meta: { kind: 'handover_confirm' } },
+    { type: 'discrepancy', amount: -18 },
+    { type: 'correction', amount: -18, meta: { appliesTo: 'seller_due' } },
+  ]);
+  assert.equal(bal.sellerDue, 460);
+  assert.equal(bal.confirmedHandovers, 460);
+  assert.equal(bal.outstanding, 0);
+  // Refused parcel: expectation reversed, seller due untouched.
+  bal = ledgerBalances([
+    { type: 'cod_expected', amount: 300 },
+    { type: 'correction', amount: -300, meta: { appliesTo: 'cod_expected' } },
+  ]);
+  assert.equal(bal.expected, 0);
+  assert.equal(bal.sellerDue, 0);
 });

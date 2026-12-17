@@ -35,6 +35,26 @@ suivi par scan à chaque étape, et rapport de cash de fin de journée.
 - **Profit réel**: coût produit, coût pub par commande, frais de retour,
   commission COD %, coût par commande *encaissée*, taux de livraison/refus.
 - **CSV**: import de commandes avec dédoublonnage + rapport, export commandes.
+- **Finance — registre & réconciliation (Phase 1)**: chaque fait d'argent est
+  une écriture **immuable** (attendu, collecté, frais, commission, dû au
+  vendeur, remise rapportée/confirmée, règlement prestataire, correction,
+  écart), postée avec clé d'idempotence — un double scan ne peut jamais
+  doubler le cash. Soldes dérivés du registre, remise livreur en deux temps
+  (rapport puis confirmation vendeur), écarts visibles. **Wassel enregistre
+  et réconcilie: il ne détient aucun fonds, pas de portefeuille, aucun
+  transfert.** Recette registre: 269 + 249 = **518**, commission **40**,
+  dû au vendeur **478 MAD**.
+- **Prestataires externes (enregistrement seulement)**: société, service,
+  références envoi/suivi, frais, statut rapporté, cash rapporté avec écart
+  automatique dans le registre. **Aucune API transporteur n'est connectée**
+  (voir `docs/phase1/provider-integration.md`).
+- **Historique de stock**: chaque réserve/déduction/retour/ajustement est
+  enregistré et visible par produit.
+- **Organisation**: chaque vendeur a son organisation (membres: propriétaire
+  + livreurs), base du multi-tenant futur; l'isolation reste par vendeur.
+- **Maroc**: MAD, fuseau Africa/Casablanca, téléphones 06/07, liste de
+  villes marocaines, interface française + navigation/tableau de bord en
+  arabe (RTL) via le bouton العربية.
 - **Rôles**: vendeur (tout) et livreur (ses livraisons, scan, son cash),
   authentification JWT, mots de passe hashés bcrypt.
 
@@ -46,15 +66,18 @@ wassel-cod-app/
 │   ├── src/
 │   │   ├── server.js   démarrage (lit backend/.env)
 │   │   ├── app.js      routes + gestion d'erreurs
-│   │   ├── models/     User, Product, Order, Settings, CashConfirmation, Counter
-│   │   ├── routes/     auth, products, orders, misc (scan/cash/stats/settings)
+│   │   ├── models/     User, Organization, Membership, Product, Order, LedgerEntry,
+│   │   │               Handover, StockMovement, Settings, CashConfirmation, Counter
+│   │   ├── routes/     auth, products, orders, finance, misc (scan/cash/stats/settings)
+│   │   ├── services/   ledger.js (registre idempotent), org.js (organisations)
 │   │   ├── middleware/ JWT + rôles vendeur/livreur
 │   │   ├── utils/      domain.js = règles pures testées (statuts, cash, risque, profit, CSV)
 │   │   └── seed.js     démo: 1 vendeur, 1 livreur, 5 produits, 5 commandes
 │   └── tests/          node:test — unitaire (domaine/validation) + intégration API sur vrai MongoDB
 ├── frontend/           React + Vite, mobile-first, français + darija
 │   └── src/            App.jsx (vues), Tickets.jsx (impression), Barcode.jsx (Code 128)
-├── docs/               cahier des charges, backlog Jira, recherche vendeurs Maroc
+├── docs/               cahier des charges, backlog, recherche, strategy/, phase1/
+├── docker-compose.prod.yml  production: Caddy HTTPS + backend + Mongo (voir docs/phase1/deployment.md)
 └── docker-compose.yml  MongoDB local
 ```
 
@@ -121,6 +144,8 @@ cd backend
 npm test              # unitaire + intégration (vrai MongoDB éphémère)
 npm run test:unit     # domaine pur + validation
 npm run test:integration  # API complète: auth, RBAC, cash 518/40/478,
+                          # registre Phase 1 (remise, correction, écart prestataire,
+                          # historique stock, organisation, dashboard),
                           # double scan concurrent, retour stock une fois,
                           # CSV importé 2 fois = 0 doublon, seed
 npm run check         # vérification syntaxe de tout le backend
@@ -144,7 +169,14 @@ POST /api/orders/import-csv        · GET /api/orders/export.csv
 GET  /api/orders/client-history/:phone
 GET  /api/scan/:code               (PRD-… produit, WSL-… commande)
 GET  /api/cash/today?date=&livreurId= · POST /api/cash/confirm
-GET/PUT /api/settings · GET /api/stats/summary
+GET/PUT /api/settings · GET /api/stats/summary (dashboard + finance)
+GET  /api/finance/ledger?type=&livreurId=&page=&limit=  (écritures immuables)
+GET  /api/finance/balances         (soldes dérivés + en attente par livreur)
+GET/POST /api/finance/handovers    (remise rapportée par le livreur)
+POST /api/finance/handovers/:id/confirm  (vendeur confirme le reçu; écart si différent)
+POST /api/finance/corrections      (vendeur; nouvelle écriture, raison obligatoire)
+POST /api/finance/settlements      (vendeur; règlement externe enregistré)
+GET  /api/products/:id/history     (historique des mouvements de stock)
 ```
 
 ## Sécurité
@@ -165,6 +197,12 @@ pratiques loi 09-08 / CNDP sur les données clients).
   doublent jamais.
 
 ## Déploiement (checklist)
+
+Chemin Phase 1 prêt à l'emploi: **un VPS + Docker Compose + Caddy (HTTPS
+automatique)**, guide pas à pas et demande exacte (hébergement + domaine +
+budget) dans [docs/phase1/deployment.md](docs/phase1/deployment.md).
+L'application n'est **pas encore déployée**: aucune URL de production
+n'existe à ce jour. Sauvegardes: `scripts/backup.sh` (cron, 14 jours).
 
 1. MongoDB managé (Atlas) ou serveur avec authentification + sauvegardes;
    ne jamais exposer Mongo sans auth (le `docker-compose.yml` local écoute
@@ -194,5 +232,8 @@ pratiques loi 09-08 / CNDP sur les données clients).
   passer à Redis/proxy si plusieurs instances.
 - Caméra et imprimante thermique à vérifier sur le téléphone/imprimante
   réels (le code tapé et le scanner USB fonctionnent toujours).
-- Voir `docs/` pour le cahier des charges, le backlog (46 tickets) et la
-  recherche sur les besoins des vendeurs COD marocains.
+- Interface arabe: navigation et tableau de bord traduits (RTL); le reste
+  des écrans reste en français pour l'instant (structure i18n extensible).
+- Voir `docs/` pour le cahier des charges, le backlog (46 tickets), la
+  recherche vendeurs, `docs/strategy/` (vision/roadmap) et `docs/phase1/`
+  (registre, déploiement, pilote vendeurs, validation 4 semaines).

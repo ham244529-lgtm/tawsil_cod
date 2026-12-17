@@ -1,6 +1,8 @@
 'use strict';
 const express = require('express');
-const { Product, Order, Settings, nextSeq } = require('../models');
+const { Product, Order, Settings, StockMovement, nextSeq } = require('../models');
+const crypto = require('crypto');
+const ledger = require('../services/ledger');
 const { requireAuth, requireRole, sellerIdOf } = require('../middleware/auth');
 const { wrap } = require('../utils/http');
 const { DomainError } = require('../utils/domain');
@@ -52,7 +54,26 @@ router.post('/', requireRole('vendeur'), wrap(async (req, res) => {
     ...input,
     barcode: `PRD-${String(seq).padStart(6, '0')}`, // barcode = ID only
   });
+  if (product.stock > 0) {
+    await ledger.postStockMovement({
+      sellerId: req.user.id, productId: product._id, type: 'create',
+      qty: product.stock, stockDelta: product.stock, reservedDelta: 0,
+      stockAfter: product.stock, reservedAfter: 0,
+      idempotencyKey: `product:${product._id}:create`,
+      createdBy: req.user.id, note: 'Stock initial à la création',
+    });
+  }
   res.status(201).json({ product: (await decorate([product], req.user.id))[0] });
+}));
+
+/** Inventory history for one product (vendeur; own products only). */
+router.get('/:id/history', requireRole('vendeur'), wrap(async (req, res) => {
+  const id = v.objectId(req.params.id, 'Produit');
+  const product = await Product.findOne({ _id: id, sellerId: req.user.id }).select('_id name barcode stock reserved');
+  if (!product) throw new DomainError(404, 'Produit introuvable.');
+  const movements = await StockMovement.find({ sellerId: req.user.id, productId: id })
+    .sort({ createdAt: -1 }).limit(200);
+  res.json({ product, movements });
 }));
 
 router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
@@ -60,16 +81,28 @@ router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
   const input = productInput(req.body || {}, { partial: true });
   if (input.stock != null) {
     // Never let stock drop below what confirmed orders have reserved.
-    const current = await Product.findOne({ _id: id, sellerId: req.user.id }).select('reserved');
+    const current = await Product.findOne({ _id: id, sellerId: req.user.id }).select('reserved stock');
     if (!current) throw new DomainError(404, 'Produit introuvable.');
     if (input.stock < current.reserved) {
       throw new DomainError(400, `Stock inférieur au réservé (${current.reserved}).`);
     }
   }
+  const before = input.stock != null
+    ? await Product.findOne({ _id: id, sellerId: req.user.id }).select('stock reserved') : null;
   const product = await Product.findOneAndUpdate(
     { _id: id, sellerId: req.user.id }, { $set: input }, { new: true, runValidators: true }
   );
   if (!product) throw new DomainError(404, 'Produit introuvable.');
+  if (before && input.stock !== before.stock) {
+    await ledger.postStockMovement({
+      sellerId: req.user.id, productId: product._id, type: 'adjust',
+      qty: Math.abs(input.stock - before.stock),
+      stockDelta: input.stock - before.stock, reservedDelta: 0,
+      stockAfter: product.stock, reservedAfter: product.reserved,
+      idempotencyKey: `product:${product._id}:adjust:${crypto.randomUUID()}`,
+      createdBy: req.user.id, note: 'Ajustement manuel du stock (modification produit)',
+    });
+  }
   res.json({ product: (await decorate([product], req.user.id))[0] });
 }));
 
@@ -89,6 +122,17 @@ router.post('/:id/stock', requireRole('vendeur'), wrap(async (req, res) => {
     if (!exists) throw new DomainError(404, 'Produit introuvable.');
     throw new DomainError(400, 'Stock disponible insuffisant pour ce retrait.');
   }
+  const clientKey = req.body && req.body.idempotencyKey
+    ? v.str(req.body.idempotencyKey, { field: 'Clé d\'idempotence', max: 120 })
+    : crypto.randomUUID();
+  await ledger.postStockMovement({
+    sellerId: req.user.id, productId: product._id, type: 'adjust',
+    qty: Math.abs(delta), stockDelta: delta, reservedDelta: 0,
+    stockAfter: product.stock, reservedAfter: product.reserved,
+    idempotencyKey: `product:${product._id}:adjust:${clientKey}`,
+    createdBy: req.user.id,
+    note: v.str(req.body && req.body.note, { field: 'Note', max: 200 }) || 'Ajustement stock (scan PRD)',
+  });
   res.json({ product: (await decorate([product], req.user.id))[0] });
 }));
 

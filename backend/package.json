@@ -7,7 +7,7 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.5.1"
   },
-  "description": "Wassel COD API — Express + MongoDB for Moroccan COD sellers and livreurs",
+  "description": "Wassel COD API \u2014 Express + MongoDB for Moroccan COD sellers and livreurs",
   "engines": {
     "node": ">=18"
   },
@@ -19,9 +19,9 @@
     "start": "node src/server.js",
     "seed": "node src/seed.js",
     "check": "node scripts/check.js",
-    "test": "node --test \"tests/*.test.js\"",
+    "test": "node --test --test-concurrency=1 \"tests/*.test.js\"",
     "test:unit": "node --test tests/domain.test.js tests/validate.test.js",
-    "test:integration": "node --test tests/api.integration.test.js"
+    "test:integration": "node --test --test-concurrency=1 tests/api.integration.test.js tests/phase1.integration.test.js"
   },
   "version": "1.0.0",
   "devDependencies": {

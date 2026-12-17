@@ -10,6 +10,7 @@ const {
   SOURCES, STATUSES, TERMINAL, round2,
 } = require('../utils/domain');
 const v = require('../utils/validate');
+const ledger = require('../services/ledger');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -48,6 +49,28 @@ async function assertLivreurOfSeller(sellerId, livreurId) {
   const livreur = await User.findOne({ _id: id, role: 'livreur', sellerId }).select('_id');
   if (!livreur) throw new DomainError(400, 'Livreur introuvable dans ta boutique.');
   return id;
+}
+
+const PROVIDER_FIELDS = ['providerName', 'providerService', 'shipmentRef', 'trackingRef', 'providerStatus'];
+
+/** Whitelisted external-provider fields (record-only; no carrier API). */
+function providerInput(input) {
+  const out = {};
+  for (const f of PROVIDER_FIELDS) {
+    if (input[f] != null) out[f] = v.str(input[f], { field: f, max: f.endsWith('Ref') ? 80 : 60 });
+  }
+  if (input.providerFee !== undefined) {
+    out.providerFee = input.providerFee == null || input.providerFee === ''
+      ? null : v.num(input.providerFee, { field: 'Frais prestataire', required: true });
+  }
+  if (input.providerReportedCash !== undefined) {
+    out.providerReportedCash = input.providerReportedCash == null || input.providerReportedCash === ''
+      ? null : v.num(input.providerReportedCash, { field: 'Cash rapporté par le prestataire', required: true });
+  }
+  // Legacy mirrors so existing UI/search keep working.
+  if (out.providerName != null) out.carrier = out.providerName;
+  if (out.trackingRef != null) out.awb = out.trackingRef;
+  return out;
 }
 
 async function createOrder(sellerId, input, actorId) {
@@ -120,6 +143,7 @@ async function createOrder(sellerId, input, actorId) {
     items, deliveryFee, total, risk,
     carrier: v.str(input.carrier, { field: 'Transporteur', max: 60 }),
     awb: v.str(input.awb, { field: 'AWB', max: 80 }),
+    ...providerInput(input),
     importKey: input.importKey || null, // set only by the CSV import route
     events: [{ by: actorId, kind: 'status', label: 'Commande créée — Nouvelle' }],
   });
@@ -141,29 +165,29 @@ function stockPlan(order, from, to) {
   for (const [productId, qty] of aggregated) {
     if (to === 'confirmee') {
       steps.push({
-        productId, inc: { reserved: qty },
+        productId, qty, movementType: 'reserve', inc: { reserved: qty },
         guard: { $expr: { $gte: [{ $subtract: ['$stock', '$reserved'] }, qty] } },
         fail: 'Stock insuffisant pour confirmer cette commande.',
       });
     } else if (to === 'annulee' && from === 'confirmee') {
       steps.push({
-        productId, inc: { reserved: -qty },
+        productId, qty, movementType: 'release', inc: { reserved: -qty },
         guard: { reserved: { $gte: qty } }, fail: 'Réservation incohérente.',
       });
     } else if (to === 'preparee') {
       steps.push({
-        productId, inc: { stock: -qty, reserved: -qty },
+        productId, qty, movementType: 'deduct', inc: { stock: -qty, reserved: -qty },
         guard: { stock: { $gte: qty }, reserved: { $gte: qty } },
         fail: 'Stock/réservation insuffisant pour préparer.',
       });
     } else if (to === 'retour_recue') {
-      steps.push({ productId, inc: { stock: qty }, guard: {}, fail: null });
+      steps.push({ productId, qty, movementType: 'restore', inc: { stock: qty }, guard: {}, fail: null });
     }
   }
   return steps;
 }
 
-async function applyStockPlan(sellerId, steps) {
+async function applyStockPlan(sellerId, steps, ctx = {}) {
   const applied = [];
   for (const step of steps) {
     const updated = await Product.findOneAndUpdate(
@@ -183,7 +207,30 @@ async function applyStockPlan(sellerId, steps) {
         ? (step.fail || 'Stock insuffisant.')
         : 'Produit de la commande introuvable (supprimé?).');
     }
+    step.stockAfter = updated.stock;
+    step.reservedAfter = updated.reserved;
     applied.push(step);
+  }
+  // Audit trail, recorded only once the whole plan succeeded. Idempotent
+  // per order+transition+product: a retry can never double-record.
+  for (const step of applied) {
+    await ledger.postStockMovement({
+      sellerId,
+      productId: step.productId,
+      type: step.movementType,
+      qty: step.qty,
+      stockDelta: step.inc.stock || 0,
+      reservedDelta: step.inc.reserved || 0,
+      stockAfter: step.stockAfter,
+      reservedAfter: step.reservedAfter,
+      orderId: ctx.order ? ctx.order._id : null,
+      orderNumber: ctx.order ? ctx.order.number : '',
+      idempotencyKey: ctx.order
+        ? `order:${ctx.order._id}:${ctx.to}:${step.productId}:${step.movementType}`
+        : `stock:${step.productId}:${Date.now()}:${Math.random()}`,
+      createdBy: ctx.actorId || null,
+      note: ctx.order ? `Commande ${ctx.order.number} → ${STATUS_LABELS[ctx.to] || ctx.to}` : '',
+    });
   }
 }
 
@@ -200,6 +247,14 @@ async function applyStockPlan(sellerId, steps) {
  */
 async function transitionOrder(req, order, next, body = {}) {
   const from = order.status;
+  if (from === next) {
+    // Self-healing retry: if a previous attempt claimed the status but died
+    // before posting ledger entries, this duplicate scan re-posts them
+    // idempotently (unique keys) before answering 409.
+    if (next === 'livree' && order.cashReceived != null) await ledger.postDelivery(order, req.user.id);
+    if (next === 'en_livraison') await ledger.postExpected(order, req.user.id);
+    if (next === 'refusee') await ledger.postRefusal(order, req.user.id);
+  }
   assertTransition(from, next); // 409 duplicate, 400 illegal
 
   const set = { status: next };
@@ -219,7 +274,9 @@ async function transitionOrder(req, order, next, body = {}) {
     const livreur = livreurId ? await User.findById(livreurId).select('commissionPerDelivery') : null;
     set.commission = livreur && livreur.commissionPerDelivery != null
       ? livreur.commissionPerDelivery
-      : (settings ? settings.commissionPerDelivery : 20);
+      : (order.providerFee != null
+        ? order.providerFee // external provider: his fee is the commission recorded
+        : (settings ? settings.commissionPerDelivery : 20));
     set.deliveredAt = new Date();
   }
   if (next === 'refusee') {
@@ -250,7 +307,8 @@ async function transitionOrder(req, order, next, body = {}) {
   }
 
   try {
-    await applyStockPlan(order.sellerId, stockPlan(order, from, next));
+    await applyStockPlan(order.sellerId, stockPlan(order, from, next),
+      { order: claimed, to: next, actorId: req.user.id });
   } catch (err) {
     // Roll the claim back so no partial update survives.
     const rollback = { status: from };
@@ -266,7 +324,12 @@ async function transitionOrder(req, order, next, body = {}) {
     );
     throw err;
   }
-  return Order.findById(order._id);
+  // Money records (idempotent). Wassel records/reconciles; it holds no funds.
+  const fresh = await Order.findById(order._id);
+  if (next === 'en_livraison') await ledger.postExpected(fresh, req.user.id);
+  if (next === 'livree') await ledger.postDelivery(fresh, req.user.id);
+  if (next === 'refusee') await ledger.postRefusal(fresh, req.user.id);
+  return fresh;
 }
 
 router.get('/', wrap(async (req, res) => {
@@ -287,6 +350,9 @@ router.get('/', wrap(async (req, res) => {
       { 'client.name': new RegExp(q, 'i') },
       { 'client.city': new RegExp(q, 'i') },
       { awb: new RegExp(q, 'i') },
+      { trackingRef: new RegExp(q, 'i') },
+      { shipmentRef: new RegExp(q, 'i') },
+      { providerName: new RegExp(q, 'i') },
     ] }];
   }
   const orders = await Order.find(filter).sort({ createdAt: -1 }).limit(500);
@@ -320,6 +386,9 @@ router.post('/', requireRole('vendeur'), wrap(async (req, res) => {
   const result = await createOrder(req.user.id, {
     client: b.client, items: b.items, source: b.source, carrier: b.carrier,
     awb: b.awb, deliveryFee: b.deliveryFee, livreurId: b.livreurId,
+    providerName: b.providerName, providerService: b.providerService,
+    shipmentRef: b.shipmentRef, trackingRef: b.trackingRef,
+    providerFee: b.providerFee, providerStatus: b.providerStatus,
   }, req.user.id);
   res.status(201).json(result);
 }));
@@ -362,6 +431,9 @@ router.post('/import-csv', requireRole('vendeur'), wrap(async (req, res) => {
           address: r.address, landmark: r.landmark,
         },
         source: r.source || 'autre', carrier: r.carrier, awb: r.awb,
+        providerName: r.providerName || r.carrier, providerService: r.providerService,
+        shipmentRef: r.shipmentRef, trackingRef: r.trackingRef || r.awb,
+        providerFee: r.providerFee === '' || r.providerFee == null ? undefined : r.providerFee,
         deliveryFee,
         items: [{ productCode: r.productCode, qty }],
         importKey,
@@ -382,10 +454,16 @@ router.get('/export.csv', requireRole('vendeur'), wrap(async (req, res) => {
     city: o.client.city, address: o.client.address, landmark: o.client.landmark,
     source: o.source, products: o.items.map((i) => `${i.name} x${i.qty}`).join(' + '),
     deliveryFee: o.deliveryFee, total: o.total, cashReceived: o.cashReceived ?? '',
-    carrier: o.carrier, awb: o.awb, createdAt: o.createdAt.toISOString(),
+    carrier: o.carrier, awb: o.awb,
+    providerName: o.providerName || '', providerService: o.providerService || '',
+    shipmentRef: o.shipmentRef || '', trackingRef: o.trackingRef || '',
+    providerFee: o.providerFee ?? '', providerReportedCash: o.providerReportedCash ?? '',
+    providerStatus: o.providerStatus || '', createdAt: o.createdAt.toISOString(),
   }));
   const csv = toCsv(rows, ['number', 'status', 'clientName', 'phone', 'city', 'address', 'landmark',
-    'source', 'products', 'deliveryFee', 'total', 'cashReceived', 'carrier', 'awb', 'createdAt']);
+    'source', 'products', 'deliveryFee', 'total', 'cashReceived', 'carrier', 'awb',
+    'providerName', 'providerService', 'shipmentRef', 'trackingRef', 'providerFee',
+    'providerReportedCash', 'providerStatus', 'createdAt']);
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="wassel-commandes.csv"');
   res.send(csv);
@@ -401,11 +479,18 @@ router.get('/:id', wrap(async (req, res) => {
 /** Edit carrier/AWB/livreur/address before delivery. Vendeur only, whitelisted. */
 router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
   const order = await findVisibleOrder(req, req.params.id);
-  if (TERMINAL.includes(order.status)) throw new DomainError(400, 'Commande terminée: modification impossible.');
   const b = req.body || {};
-  const set = {};
+  const set = { ...providerInput(b) };
   if (b.carrier != null) set.carrier = v.str(b.carrier, { field: 'Transporteur', max: 60 });
   if (b.awb != null) set.awb = v.str(b.awb, { field: 'AWB', max: 80 });
+  if (TERMINAL.includes(order.status)) {
+    // After delivery only provider recording may change (reported cash etc.).
+    const providerOnly = [...PROVIDER_FIELDS, 'providerFee', 'providerReportedCash', 'carrier', 'awb'];
+    const extra = Object.keys(b).filter((k) => !providerOnly.includes(k));
+    if (extra.length) {
+      throw new DomainError(400, 'Commande terminée: seul l\'enregistrement prestataire peut changer.');
+    }
+  }
   if (b.livreurId !== undefined) set.livreurId = await assertLivreurOfSeller(req.user.id, b.livreurId || null);
   if (b.client && typeof b.client === 'object') {
     const c = { ...order.client.toObject() };
@@ -424,7 +509,18 @@ router.patch('/:id', requireRole('vendeur'), wrap(async (req, res) => {
   const updated = await Order.findOneAndUpdate(
     { _id: order._id, sellerId: req.user.id }, { $set: set }, { new: true, runValidators: true }
   );
-  res.json({ order: updated });
+  // Provider reported cash: record it in the ledger + discrepancy if any.
+  let providerReport = null;
+  if (set.providerReportedCash != null
+      && set.providerReportedCash !== order.providerReportedCash) {
+    providerReport = await ledger.postProviderReport(updated, set.providerReportedCash, req.user.id);
+  }
+  res.json({
+    order: updated,
+    ...(providerReport
+      ? { providerDiscrepancy: providerReport.diff, providerExpectedDue: providerReport.expectedDue }
+      : {}),
+  });
 }));
 
 /** The heart: status change by button or by scan. Duplicate step -> 409. */
