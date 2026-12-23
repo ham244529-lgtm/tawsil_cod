@@ -63,6 +63,15 @@ suivi par scan à chaque étape, et rapport de cash de fin de journée.
   269 + 249 = **518** collectés, frais **40**, dû au vendeur **478 MAD**.
   Toujours enregistrement/réconciliation seulement: aucun fonds détenu,
   aucune API transporteur connectée. Voir `docs/phase-2/PHASE2-REPORT.md`.
+- **Application mobile (Phase 3)**: Expo (Android d'abord, iOS compatible)
+  dans `mobile/` — livreur d'abord (colis du jour, scan Code 128 caméra +
+  code manuel, appel/WhatsApp/itinéraire, livrée avec cash, refus, absent
+  + report, remise de cash), vendeur et société en version légère,
+  **hors ligne d'abord** (cache des listes + file d'actions synchronisée à
+  la reconnexion avec clés d'idempotence, conflit 409 visible, jamais de
+  cash en double). Même API Phase 1+2, aucun changement backend. Test
+  local via Expo Go, pas encore de build APK/IPA ni de publication store.
+  Voir `mobile/README.md` et `docs/phase-3/PHASE3-REPORT.md`.
 - **Maroc**: MAD, fuseau Africa/Casablanca, téléphones 06/07, liste de
   villes marocaines, interface française + navigation/tableau de bord en
   arabe (RTL) via le bouton العربية.
@@ -87,7 +96,9 @@ wassel-cod-app/
 │   └── tests/          node:test — unitaire (domaine/validation) + intégration API sur vrai MongoDB
 ├── frontend/           React + Vite, mobile-first, français + darija
 │   └── src/            App.jsx (vues), Tickets.jsx (impression), Barcode.jsx (Code 128)
-├── docs/               cahier des charges, backlog, recherche, strategy/, phase1/, phase-2/
+├── mobile/             Expo React Native (Phase 3): livreur/vendeur/société, hors ligne
+│   └── src/            api/queue/money testés, écrans Colis/Scan/Cash/File
+├── docs/               cahier des charges, backlog, recherche, strategy/, phase1/, phase-2/, phase-3/
 ├── docker-compose.prod.yml  production: Caddy HTTPS + backend + Mongo (voir docs/phase1/deployment.md)
 └── docker-compose.yml  MongoDB local
 ```

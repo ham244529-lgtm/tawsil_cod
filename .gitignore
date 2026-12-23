@@ -6,3 +6,9 @@ dist/
 coverage/
 .env.prod
 backups/
+
+# Mobile (Expo)
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/.test-build/
