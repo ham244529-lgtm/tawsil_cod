@@ -4,14 +4,25 @@ import { STATUS, NEXT, SOURCES, REFUSALS, mad, waLink, whatsappTemplate, darijaS
 import Barcode from './Barcode.jsx';
 import { t, getLang, saveLang, MOROCCAN_CITIES } from './i18n.js';
 import { ProductTicket, OrderTicket, PrintOverlay } from './Tickets.jsx';
+import {
+  CompanyDashboard, CompanyShipments, CompanyStaff, CompanySettings,
+  CompanyFinance, PartnershipsPage, SellerShipments, CourierShipments,
+} from './Company.jsx';
 
 const NAV_VENDEUR = [
   ['accueil', '🏠', 'nav_accueil'], ['confirmer', '📞', 'nav_confirmer'],
   ['commandes', '📦', 'nav_commandes'], ['produits', '🏷', 'nav_produits'],
   ['scanner', '📷', 'nav_scanner'], ['cash', '💵', 'nav_cash'],
+  ['partenaires', '🤝', 'nav_partenaires'], ['expeditions', '🚚', 'nav_expeditions'],
   ['finance', '🧾', 'nav_finance'], ['stats', '📊', 'nav_stats'],
   ['reglages', '⚙', 'nav_reglages'],
 ];
+const NAV_COMPANY = [
+  ['societe', '🏢', 'nav_societe'], ['societe-expeditions', '📦', 'nav_expeditions'],
+  ['partenaires', '🤝', 'nav_partenaires'], ['equipe', '👥', 'nav_equipe'],
+  ['societe-finance', '🧾', 'nav_finance'], ['societe-reglages', '⚙', 'nav_reglages'],
+];
+const NAV_COURIER = [['colis', '🚚', 'nav_colis']];
 const NAV_LIVREUR = [
   ['accueil', '🏠', 'nav_accueil'], ['commandes', '🚚', 'nav_livraisons'],
   ['scanner', '📷', 'nav_scanner'], ['cash', '💵', 'nav_mon_cash'],
@@ -20,7 +31,7 @@ const NAV_LIVREUR = [
 
 function Auth({ onLogin }) {
   const [mode, setMode] = useState('login');
-  const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', shopName: '' });
+  const [form, setForm] = useState({ name: '', email: '', phone: '', password: '', shopName: '', accountType: 'seller', companyName: '', city: '', zones: '' });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
@@ -28,8 +39,9 @@ function Auth({ onLogin }) {
     e.preventDefault(); setError(''); setBusy(true);
     try {
       const data = await api(mode === 'login' ? '/auth/login' : '/auth/register', { method: 'POST', body: form });
-      saveSession(data.token, data.user);
-      onLogin(data.user);
+      const sessionUser = { ...data.user, memberships: data.memberships || [], organization: data.organization };
+      saveSession(data.token, sessionUser);
+      onLogin(sessionUser);
     } catch (err) { setError(err.message); } finally { setBusy(false); }
   }
   return (
@@ -37,17 +49,28 @@ function Auth({ onLogin }) {
       <div className="logo" style={{ fontSize: '2rem' }}>Wassel <span>COD</span></div>
       <p className="muted">Paiement à la livraison au Maroc: tickets code-barres, confirmation, livraison, cash. Aucune commande perdue, aucun cash perdu.</p>
       <form className="card" onSubmit={submit}>
-        <h1>{mode === 'login' ? 'Connexion' : 'Créer ma boutique'}</h1>
+        <h1>{mode === 'login' ? 'Connexion' : form.accountType === 'company' ? 'Créer ma société de livraison' : 'Créer ma boutique'}</h1>
         {error && <div className="error">{error}</div>}
         {mode === 'register' && (<>
+          <label>Type de compte</label>
+          <select value={form.accountType} onChange={set('accountType')}>
+            <option value="seller">Vendeur e-commerce</option>
+            <option value="company">Société de livraison</option>
+          </select>
           <label>Nom</label><input value={form.name} onChange={set('name')} required />
-          <label>Nom de la boutique</label><input value={form.shopName} onChange={set('shopName')} />
+          {form.accountType === 'company' ? (<>
+            <label>Nom de la société</label><input value={form.companyName} onChange={set('companyName')} required />
+            <label>Ville / hub</label><input value={form.city} onChange={set('city')} placeholder="Nador" />
+            <label>Zones desservies (virgules)</label><input value={form.zones} onChange={set('zones')} placeholder="Nador, Berkane, Oujda" />
+          </>) : (
+            <><label>Nom de la boutique</label><input value={form.shopName} onChange={set('shopName')} /></>
+          )}
           <label>Téléphone</label><input value={form.phone} onChange={set('phone')} placeholder="06…" />
         </>)}
         <label>Email</label><input type="email" value={form.email} onChange={set('email')} required />
         <label>Mot de passe (8+ caractères)</label><input type="password" value={form.password} onChange={set('password')} required minLength={mode === 'register' ? 8 : undefined} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
         <button className="btn primary big" style={{ width: '100%' }} disabled={busy}>
-          {busy ? 'Un instant…' : mode === 'login' ? 'Se connecter' : 'Créer le compte vendeur'}
+          {busy ? 'Un instant…' : mode === 'login' ? 'Se connecter' : form.accountType === 'company' ? 'Créer le compte société' : 'Créer le compte vendeur'}
         </button>
         <p className="hint">
           {mode === 'login'
@@ -72,8 +95,26 @@ export default function App() {
   const [lang, setLang] = useState(getLang());
   useEffect(() => { saveLang(lang); }, [lang]);
 
+  const memberships = user?.memberships || [];
+  const companyMembership = memberships.find((m) => m.type === 'company');
+  const isCompanyStaff = companyMembership && ['owner', 'dispatcher'].includes(companyMembership.role);
+  const isCompanyCourier = companyMembership && companyMembership.role === 'livreur' && !user?.sellerId;
+  const isSellerSide = user?.role === 'vendeur' || (user?.role === 'livreur' && !!user?.sellerId);
+
+  useEffect(() => {
+    if (user && !user.memberships) {
+      api('/auth/me').then((d) => {
+        const merged = { ...user, memberships: d.memberships || [], organization: d.organization };
+        saveSession(getToken(), merged);
+        setUser(merged);
+      }).catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
   const reload = useCallback(async () => {
     if (!user) return;
+    if (!isSellerSide) { setLoading(false); return; }
     try {
       const [products, orders, settings, stats, cash, finance, handovers, ledgerRes] = await Promise.all([
         api('/products'), api('/orders'), api('/settings'), api('/stats/summary'), api('/cash/today'),
@@ -92,13 +133,18 @@ export default function App() {
       if (/Connexion|Session/.test(err.message)) { clearSession(); setUser(null); }
       else { setError(err.message); setLoading(false); }
     }
-  }, [user]);
+  }, [user, isSellerSide]);
 
   useEffect(() => { reload(); }, [reload]);
 
   if (!user) return <Auth onLogin={setUser} />;
   const ctx = { user, data, reload, setError, setNotice, setPrintTicket, selected, setSelected, setView, lang };
-  const nav = user.role === 'vendeur' ? NAV_VENDEUR : NAV_LIVREUR;
+  const nav = isCompanyCourier ? NAV_COURIER
+    : isCompanyStaff && !isSellerSide ? NAV_COMPANY
+    : isCompanyStaff ? [...NAV_VENDEUR, ...NAV_COMPANY.filter(([k]) => k !== 'partenaires')]
+    : user.role === 'vendeur' ? NAV_VENDEUR : NAV_LIVREUR;
+  const homeView = isCompanyCourier ? 'colis' : isCompanyStaff && !isSellerSide ? 'societe' : 'accueil';
+  const currentView = nav.some(([k]) => k === view) ? view : homeView;
 
   return (
     <div className="app">
@@ -115,20 +161,28 @@ export default function App() {
       {loading && <div className="ok">{t(lang, 'loading')}</div>}
       {error && <div className="error">{error} <button className="btn" onClick={reload}>Réessayer</button></div>}
       {notice && <div className="ok">{notice}</div>}
-      {view === 'accueil' && <Dashboard ctx={ctx} />}
-      {view === 'confirmer' && <Confirmation ctx={ctx} />}
-      {view === 'commandes' && (selected
+      {currentView === 'accueil' && <Dashboard ctx={ctx} />}
+      {currentView === 'confirmer' && <Confirmation ctx={ctx} />}
+      {currentView === 'commandes' && (selected
         ? <OrderDetail ctx={ctx} order={data.orders.find((o) => o._id === selected) || selected} />
         : <Orders ctx={ctx} />)}
-      {view === 'produits' && <Products ctx={ctx} />}
-      {view === 'scanner' && <Scan ctx={ctx} />}
-      {view === 'cash' && <Cash ctx={ctx} />}
-      {view === 'finance' && <Finance ctx={ctx} />}
-      {view === 'stats' && <Stats ctx={ctx} />}
-      {view === 'reglages' && <SettingsView ctx={ctx} />}
+      {currentView === 'produits' && <Products ctx={ctx} />}
+      {currentView === 'scanner' && <Scan ctx={ctx} />}
+      {currentView === 'cash' && <Cash ctx={ctx} />}
+      {currentView === 'finance' && <Finance ctx={ctx} />}
+      {currentView === 'stats' && <Stats ctx={ctx} />}
+      {currentView === 'reglages' && <SettingsView ctx={ctx} />}
+      {currentView === 'partenaires' && <PartnershipsPage ctx={ctx} side={isSellerSide && user.role === 'vendeur' ? 'seller' : 'company'} />}
+      {currentView === 'expeditions' && <SellerShipments ctx={ctx} />}
+      {currentView === 'societe' && <CompanyDashboard ctx={ctx} />}
+      {currentView === 'societe-expeditions' && <CompanyShipments ctx={ctx} />}
+      {currentView === 'equipe' && <CompanyStaff ctx={ctx} />}
+      {currentView === 'societe-finance' && <CompanyFinance ctx={ctx} />}
+      {currentView === 'societe-reglages' && <CompanySettings ctx={ctx} />}
+      {currentView === 'colis' && <CourierShipments ctx={ctx} />}
       <nav className="bottom-nav">
         {nav.map(([key, icon, labelKey]) => (
-          <button key={key} className={view === key ? 'active' : ''} onClick={() => { setView(key); setSelected(null); setNotice(''); }}>
+          <button key={key} className={currentView === key ? 'active' : ''} onClick={() => { setView(key); setSelected(null); setNotice(''); }}>
             {icon} {t(lang, labelKey)}{key === 'confirmer' && data.queue.length ? ` (${data.queue.length})` : ''}
           </button>
         ))}

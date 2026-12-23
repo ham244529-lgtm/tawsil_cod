@@ -289,7 +289,13 @@ function ledgerBalances(entries) {
     ? round2(sum('seller_due') + corrections)
     : round2(collected - commissions + corrections);
   const confirmedHandovers = sum('settlement_recorded', (e) => e.meta && e.meta.kind === 'handover_confirm');
-  const settlements = sum('settlement_recorded', (e) => !e.meta || e.meta.kind !== 'handover_confirm');
+  // Phase 2: company settlements confirmed by the seller reduce outstanding
+  // exactly like provider settlements. Courier->company handovers are a
+  // separate leg (courierOutstanding), never double-counted here.
+  const settlements = round2(
+    sum('settlement_recorded', (e) => !e.meta || e.meta.kind !== 'handover_confirm')
+    + sum('company_settlement')
+  );
   return {
     expected: round2(sum('cod_expected') + expectedCorrections),
     collected,
@@ -301,12 +307,43 @@ function ledgerBalances(entries) {
     confirmedHandovers,
     settlements,
     discrepancies: sum('discrepancy'),
+    companyFees: sum('company_fee'),
+    courierHandovers: sum('courier_handover'),
+    companySettlements: sum('company_settlement'),
     outstanding: round2(sellerDue - confirmedHandovers - settlements),
     entriesCount: entries.length,
   };
 }
 
+/** Phase 2 shipment lifecycle. No going backwards; same status = 409. */
+const SHIPMENT_TRANSITIONS = {
+  dispatched: ['accepted', 'rejected'],
+  accepted: ['assigned', 'rejected'],
+  assigned: ['out_for_delivery'],
+  out_for_delivery: ['delivered', 'refused'],
+  refused: ['returned'],
+  returned: ['returned_to_seller'],
+  delivered: [],
+  rejected: [],
+  returned_to_seller: [],
+};
+const SHIPMENT_LABELS = {
+  dispatched: 'Envoyé à la société', accepted: 'Accepté', rejected: 'Refusé par la société',
+  assigned: 'Assigné au livreur', out_for_delivery: 'En livraison', delivered: 'Livré',
+  refused: 'Refusé par le client', returned: 'Retour au hub', returned_to_seller: 'Retour reçu par le vendeur',
+};
+function assertShipmentTransition(current, next) {
+  if (!SHIPMENT_TRANSITIONS[next] && next !== 'delivered') throw new DomainError(400, `Statut expédition inconnu: ${next}`);
+  if (current === next) throw new DomainError(409, `Déjà « ${SHIPMENT_LABELS[next] || next} » — scan en double bloqué.`);
+  const allowed = SHIPMENT_TRANSITIONS[current] || [];
+  if (!allowed.includes(next)) {
+    throw new DomainError(400, `Transition impossible: ${SHIPMENT_LABELS[current] || current} → ${SHIPMENT_LABELS[next] || next}.`);
+  }
+  return true;
+}
+
 module.exports = {
+  SHIPMENT_TRANSITIONS, SHIPMENT_LABELS, assertShipmentTransition,
   STATUSES, STATUS_LABELS, TRANSITIONS, TERMINAL, REFUSAL_REASONS, SOURCES,
   DomainError, assertTransition, normalizePhone, isValidMoroccanPhone,
   riskScore, cashReport, profitReport, ledgerBalances, nextRelance, parseCsv, toCsv, importFingerprint, round2, rate,

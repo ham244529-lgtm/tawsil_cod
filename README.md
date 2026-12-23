@@ -52,6 +52,17 @@ suivi par scan à chaque étape, et rapport de cash de fin de journée.
   enregistré et visible par produit.
 - **Organisation**: chaque vendeur a son organisation (membres: propriétaire
   + livreurs), base du multi-tenant futur; l'isolation reste par vendeur.
+- **Sociétés de livraison (Phase 2)**: compte société (zones, frais par
+  ville/retour/COD %), équipe dispatcher/livreurs, partenariats
+  vendeur↔société par code (CMP-…/SLR-…, frais convenus figés), expéditions
+  séparées des commandes (dispatch, acceptation, assignation en masse,
+  tentatives, retours avec stock restauré une fois), finance société sur le
+  même registre immuable (frais société, remise livreur en deux temps,
+  règlement société confirmé par le vendeur, litiges résolus par écriture de
+  correction), journal d'audit, clés d'idempotence. Recette société:
+  269 + 249 = **518** collectés, frais **40**, dû au vendeur **478 MAD**.
+  Toujours enregistrement/réconciliation seulement: aucun fonds détenu,
+  aucune API transporteur connectée. Voir `docs/phase-2/PHASE2-REPORT.md`.
 - **Maroc**: MAD, fuseau Africa/Casablanca, téléphones 06/07, liste de
   villes marocaines, interface française + navigation/tableau de bord en
   arabe (RTL) via le bouton العربية.
@@ -66,17 +77,17 @@ wassel-cod-app/
 │   ├── src/
 │   │   ├── server.js   démarrage (lit backend/.env)
 │   │   ├── app.js      routes + gestion d'erreurs
-│   │   ├── models/     User, Organization, Membership, Product, Order, LedgerEntry,
+│   │   ├── models/     User, Organization, Membership, Partnership, Shipment, Product, Order, LedgerEntry,
 │   │   │               Handover, StockMovement, Settings, CashConfirmation, Counter
-│   │   ├── routes/     auth, products, orders, finance, misc (scan/cash/stats/settings)
+│   │   ├── routes/     auth, products, orders, finance, phase2 (société/partenariats/expéditions), misc
 │   │   ├── services/   ledger.js (registre idempotent), org.js (organisations)
 │   │   ├── middleware/ JWT + rôles vendeur/livreur
 │   │   ├── utils/      domain.js = règles pures testées (statuts, cash, risque, profit, CSV)
-│   │   └── seed.js     démo: 1 vendeur, 1 livreur, 5 produits, 5 commandes
+│   │   └── seed.js     démo: vendeur, livreurs, société + partenariat + expédition, 5 produits/commandes
 │   └── tests/          node:test — unitaire (domaine/validation) + intégration API sur vrai MongoDB
 ├── frontend/           React + Vite, mobile-first, français + darija
 │   └── src/            App.jsx (vues), Tickets.jsx (impression), Barcode.jsx (Code 128)
-├── docs/               cahier des charges, backlog, recherche, strategy/, phase1/
+├── docs/               cahier des charges, backlog, recherche, strategy/, phase1/, phase-2/
 ├── docker-compose.prod.yml  production: Caddy HTTPS + backend + Mongo (voir docs/phase1/deployment.md)
 └── docker-compose.yml  MongoDB local
 ```

@@ -38,11 +38,17 @@ app.get('/api/health', (req, res) => {
   const db = mongoose.connection.readyState === 1 ? 'connected' : 'disconnected';
   res.status(db === 'connected' ? 200 : 503).json({ ok: db === 'connected', app: 'wassel-cod', db });
 });
-app.use('/api/auth', require('./routes/auth'));
-app.use('/api/products', require('./routes/products'));
-app.use('/api/orders', require('./routes/orders'));
-app.use('/api/finance', require('./routes/finance'));
-app.use('/api', require('./routes/misc')); // /scan/:code /cash/* /settings /stats/summary
+const mounts = [
+  ['/auth', require('./routes/auth')],
+  ['/products', require('./routes/products')],
+  ['/orders', require('./routes/orders')],
+  ['/finance', require('./routes/finance')],
+  ['', require('./routes/phase2')], // Phase 2: /company /partnerships /shipments /disputes /audit
+  ['', require('./routes/misc')], // /scan/:code /cash/* /settings /stats/summary
+];
+for (const prefix of ['/api', '/api/v1']) { // /api/v1 alias, Phase 1 routes unbroken
+  for (const [path, router] of mounts) app.use(prefix + path, router);
+}
 
 // Single-service deployment (e.g. Render free test): if the frontend build
 // exists next to the backend, serve it same-origin so /api works without

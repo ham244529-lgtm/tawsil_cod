@@ -11,13 +11,17 @@ const bcrypt = require('bcryptjs');
 const {
   User, Product, Order, Settings, CashConfirmation, Counter,
   Organization, Membership, LedgerEntry, Handover, StockMovement,
+  Partnership, Shipment, CompanySettlement, Dispute,
 } = require('./models');
-const { ensureOrgForUser } = require('./services/org');
+const { ensureOrgForUser, createCompanyOrg, ensureMembership } = require('./services/org');
+const { feeSnapshotFor } = require('./services/audit');
 const ledger = require('./services/ledger');
 const { connectDb } = require('./config/db');
 
 const VENDEUR_EMAIL = process.env.SEED_VENDEUR_EMAIL || 'demo@wassel.ma';
 const LIVREUR_EMAIL = process.env.SEED_LIVREUR_EMAIL || 'livreur@wassel.ma';
+const COMPANY_EMAIL = process.env.SEED_COMPANY_EMAIL || 'societe@wassel.ma';
+const COURIER_EMAIL = process.env.SEED_COURIER_EMAIL || 'livreur-societe@wassel.ma';
 const PASSWORD = process.env.SEED_PASSWORD || 'demo1234';
 
 async function main() {
@@ -49,6 +53,21 @@ async function main() {
     if (oldOrg) {
       await Membership.deleteMany({ orgId: oldOrg._id });
       await Organization.deleteOne({ _id: oldOrg._id });
+    }
+    const oldCompanyOwner = await User.findOne({ email: COMPANY_EMAIL });
+    if (oldCompanyOwner) {
+      const oldCompanyOrg = await Organization.findOne({ ownerId: oldCompanyOwner._id, type: 'company' });
+      if (oldCompanyOrg) {
+        await Shipment.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await Partnership.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await CompanySettlement.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await Dispute.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await Handover.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await LedgerEntry.collection.deleteMany({ companyOrgId: oldCompanyOrg._id });
+        await Membership.deleteMany({ orgId: oldCompanyOrg._id });
+        await Organization.deleteOne({ _id: oldCompanyOrg._id });
+      }
+      await User.deleteMany({ email: { $in: [COMPANY_EMAIL, COURIER_EMAIL] } });
     }
     await Counter.deleteMany({ key: new RegExp(`^${vendeur._id}:`) });
     await User.deleteMany({ sellerId: vendeur._id });
@@ -147,9 +166,47 @@ async function main() {
   const deliveredDemo = await Order.findOne({ sellerId: vendeur._id, status: 'livree' });
   if (deliveredDemo) await ledger.postDelivery(deliveredDemo, vendeur._id);
 
+  // Phase 2 demo: delivery company + courier + active partnership + 1 shipment
+  // waiting for acceptance (fake data only, same seed guards as above).
+  const companyOwner = await User.create({
+    name: 'Démo Société', email: COMPANY_EMAIL, phone: '0600000010',
+    role: 'company', passwordHash,
+  });
+  const companyOrg = await createCompanyOrg(companyOwner, {
+    name: 'Démo Livraison Nador', phone: '0600000010', city: 'Nador',
+    zones: ['Nador', 'Berkane', 'Oujda'],
+    fees: { deliveryFeeDefault: 20, returnFee: 10, codFeePercent: 0, cityFees: [{ city: 'Casablanca', fee: 35 }] },
+  });
+  const courier = await User.create({
+    name: 'Démo Livreur Société', email: COURIER_EMAIL, phone: '0600000011',
+    role: 'livreur', sellerId: null, commissionPerDelivery: 20, passwordHash,
+  });
+  await ensureMembership(courier._id, companyOrg._id, 'livreur');
+  const sellerOrg = await Organization.findOne({ ownerId: vendeur._id, type: 'seller' });
+  const partnership = await Partnership.create({
+    sellerOrgId: sellerOrg._id, companyOrgId: companyOrg._id, sellerId: vendeur._id,
+    status: 'active', invitedByOrgId: sellerOrg._id,
+    feeAgreement: companyOrg.fees,
+  });
+  const preparedDemo = await Order.findOne({ sellerId: vendeur._id, status: 'preparee' });
+  if (preparedDemo) {
+    const shipment = await Shipment.create({
+      orderId: preparedDemo._id, sellerId: vendeur._id,
+      sellerOrgId: sellerOrg._id, companyOrgId: companyOrg._id,
+      partnershipId: partnership._id, code: preparedDemo.number,
+      status: 'dispatched', codAmount: preparedDemo.total, city: preparedDemo.client.city,
+      feeSnapshot: feeSnapshotFor(partnership.feeAgreement, preparedDemo.client.city, preparedDemo.total),
+      history: [{ by: vendeur._id, from: '', to: 'dispatched', label: 'Envoyé à la société partenaire (démo)' }],
+    });
+    await Order.updateOne({ _id: preparedDemo._id },
+      { $set: { activeShipmentId: shipment._id, companyOrgId: companyOrg._id } });
+  }
+
   console.log('[seed] Démo créée (mot de passe = SEED_PASSWORD de ton .env, non affiché):');
   console.log(`  Vendeur: ${VENDEUR_EMAIL}`);
   console.log(`  Livreur: ${LIVREUR_EMAIL}`);
+  console.log(`  Société: ${COMPANY_EMAIL} (code ${companyOrg.code})`);
+  console.log(`  Livreur société: ${COURIER_EMAIL}`);
   console.log('  5 produits PRD-000001..5, 5 commandes WSL-…-000001..5 (dont 1 livrée 249 MAD)');
   await mongoose.disconnect();
 }

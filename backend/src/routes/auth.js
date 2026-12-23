@@ -7,7 +7,8 @@ const { wrap, publicUser } = require('../utils/http');
 const { DomainError } = require('../utils/domain');
 const v = require('../utils/validate');
 const { rateLimit } = require('../utils/rateLimit');
-const { ensureOrgForUser, ensureSellerOrg, ensureMembership, publicOrg } = require('../services/org');
+const { ensureOrgForUser, ensureSellerOrg, ensureMembership, publicOrg, publicMemberships, createCompanyOrg } = require('../services/org');
+const { parseFees, parseZones } = require('../services/audit');
 
 const router = express.Router();
 
@@ -22,16 +23,42 @@ const registerLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 20 });
 // reveal whether an account exists.
 const DUMMY_HASH = bcrypt.hashSync('wassel-dummy-password-for-timing', 10);
 
-/** Register a vendeur (seller). Livreurs are created by their vendeur. */
+/**
+ * Register: seller account (existing) or company account (Phase 2:
+ * accountType='company' + companyName, city, zones, phone, fees).
+ */
 router.post('/register', registerLimit, wrap(async (req, res) => {
   const b = req.body || {};
+  const accountType = b.accountType === 'company' ? 'company' : 'seller';
   const name = v.str(b.name, { field: 'Nom', required: true, max: 120 });
   const email = v.email(b.email);
   const phone = v.str(b.phone, { field: 'Téléphone', max: 20 });
-  const shopName = v.str(b.shopName, { field: 'Nom de la boutique', max: 120 });
   const password = v.password(b.password);
   const exists = await User.findOne({ email });
   if (exists) throw new DomainError(409, 'Un compte existe déjà avec cet email.');
+  if (accountType === 'company') {
+    const companyName = v.str(b.companyName || b.shopName, { field: 'Nom de la société', required: true, max: 120 });
+    const city = v.str(b.city, { field: 'Ville', max: 80 });
+    const zones = parseZones(b.zones) || [];
+    const fees = parseFees(b.fees, { deliveryFeeDefault: 20, cityFees: [], returnFee: 0, codFeePercent: 0 });
+    const user = await User.create({
+      name, email, phone, role: 'company',
+      passwordHash: await bcrypt.hash(password, 10),
+    });
+    try {
+      await createCompanyOrg(user, { name: companyName, phone, city, zones, fees });
+    } catch (err) {
+      await User.deleteOne({ _id: user._id });
+      throw err;
+    }
+    const { organization, membership, memberships } = await ensureOrgForUser(user);
+    return res.status(201).json({
+      token: signToken(user), user: publicUser(user),
+      organization: publicOrg(organization, membership),
+      memberships: publicMemberships(memberships),
+    });
+  }
+  const shopName = v.str(b.shopName, { field: 'Nom de la boutique', max: 120 });
   const user = await User.create({
     name, email, phone, role: 'vendeur',
     passwordHash: await bcrypt.hash(password, 10),
@@ -42,11 +69,27 @@ router.post('/register', registerLimit, wrap(async (req, res) => {
     await User.deleteOne({ _id: user._id }); // no orphan account without settings
     throw err;
   }
-  const { organization, membership } = await ensureOrgForUser(user);
-  res.status(201).json({
+  const { organization, membership, memberships } = await ensureOrgForUser(user);
+  return res.status(201).json({
     token: signToken(user), user: publicUser(user),
     organization: publicOrg(organization, membership),
+    memberships: publicMemberships(memberships),
   });
+}));
+
+/** Existing user also creates a company org (belongs to seller + company). */
+router.post('/company-org', requireAuth, wrap(async (req, res) => {
+  const b = req.body || {};
+  const user = await User.findById(req.user.id);
+  const org = await createCompanyOrg(user, {
+    name: v.str(b.companyName || b.name, { field: 'Nom de la société', required: true, max: 120 }),
+    phone: v.str(b.phone, { field: 'Téléphone', max: 20 }) || user.phone,
+    city: v.str(b.city, { field: 'Ville', max: 80 }),
+    zones: parseZones(b.zones) || [],
+    fees: parseFees(b.fees, { deliveryFeeDefault: 20, cityFees: [], returnFee: 0, codFeePercent: 0 }),
+  });
+  const { memberships } = await ensureOrgForUser(user);
+  res.status(201).json({ organization: publicOrg(org, { role: 'owner' }), memberships: publicMemberships(memberships) });
 }));
 
 router.post('/login', loginLimit, wrap(async (req, res) => {
@@ -56,18 +99,23 @@ router.post('/login', loginLimit, wrap(async (req, res) => {
   const user = email ? await User.findOne({ email }) : null;
   const ok = await bcrypt.compare(password, user ? user.passwordHash : DUMMY_HASH);
   if (!user || !ok) throw new DomainError(401, 'Email ou mot de passe incorrect.');
-  const { organization, membership } = await ensureOrgForUser(user); // lazy backfill
+  if (user.active === false) throw new DomainError(401, 'Compte désactivé.');
+  const { organization, membership, memberships } = await ensureOrgForUser(user); // lazy backfill
   res.json({
     token: signToken(user), user: publicUser(user),
     organization: publicOrg(organization, membership),
+    memberships: publicMemberships(memberships),
   });
 }));
 
 router.get('/me', requireAuth, wrap(async (req, res) => {
   const user = await User.findById(req.user.id);
   if (!user) throw new DomainError(404, 'Utilisateur introuvable.');
-  const { organization, membership } = await ensureOrgForUser(user); // lazy backfill
-  res.json({ user: publicUser(user), organization: publicOrg(organization, membership) });
+  const { organization, membership, memberships } = await ensureOrgForUser(user); // lazy backfill
+  res.json({
+    user: publicUser(user), organization: publicOrg(organization, membership),
+    memberships: publicMemberships(memberships),
+  });
 }));
 
 /** Vendeur creates a livreur account attached to his shop. */

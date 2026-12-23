@@ -24,7 +24,8 @@ function errorHandler(err, req, res, next) { // eslint-disable-line no-unused-va
 function publicUser(u) {
   return {
     id: String(u._id), name: u.name, email: u.email, phone: u.phone,
-    role: u.role, sellerId: u.sellerId ? String(u.sellerId) : String(u._id),
+    role: u.role, sellerId: u.sellerId ? String(u.sellerId) : (u.role === 'vendeur' ? String(u._id) : null),
+    active: u.active !== false,
     commissionPerDelivery: u.commissionPerDelivery,
   };
 }

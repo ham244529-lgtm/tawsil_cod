@@ -8,7 +8,8 @@ const userSchema = new mongoose.Schema(
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     phone: { type: String, default: '', maxlength: 20 },
     passwordHash: { type: String, required: true },
-    role: { type: String, enum: ['vendeur', 'livreur'], required: true },
+    role: { type: String, enum: ['vendeur', 'livreur', 'company'], required: true },
+    active: { type: Boolean, default: true }, // deactivated staff: token stops working (Phase 2)
     // For a livreur: the vendeur he works for. For a vendeur: null (he is the seller).
     sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     commissionPerDelivery: { type: Number, default: 20, min: 0, max: 100000 },
@@ -101,6 +102,8 @@ const orderSchema = new mongoose.Schema(
     deliveryAttempts: { type: Number, default: 0 },
     rescheduleDate: { type: Date, default: null },
     events: [eventSchema],
+    activeShipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shipment', default: null },
+    companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null },
     deliveredAt: { type: Date, default: null },
     refusedAt: { type: Date, default: null },
   },
@@ -167,16 +170,29 @@ const organizationSchema = new mongoose.Schema(
     name: { type: String, required: true, trim: true, maxlength: 120 },
     ownerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     status: { type: String, enum: ['active', 'suspended'], default: 'active' },
+    // Phase 2: shareable invite code (e.g. CMP-8F3K2A / SLR-…), profile, fees.
+    code: { type: String, default: null, uppercase: true, trim: true, maxlength: 16 },
+    phone: { type: String, default: '', maxlength: 20 },
+    city: { type: String, default: '', maxlength: 80 },
+    zones: [{ type: String, maxlength: 80 }],
+    fees: {
+      deliveryFeeDefault: { type: Number, default: 20, min: 0, max: 100000 },
+      cityFees: [{ city: { type: String, maxlength: 80 }, fee: { type: Number, min: 0, max: 100000 } }],
+      returnFee: { type: Number, default: 0, min: 0, max: 100000 },
+      codFeePercent: { type: Number, default: 0, min: 0, max: 100 },
+    },
   },
   { timestamps: true }
 );
 organizationSchema.index({ ownerId: 1, type: 1 }, { unique: true });
+organizationSchema.index({ code: 1 }, { unique: true, partialFilterExpression: { code: { $type: 'string' } } });
 
 const membershipSchema = new mongoose.Schema(
   {
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     orgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
-    role: { type: String, enum: ['owner', 'member', 'livreur'], required: true },
+    role: { type: String, enum: ['owner', 'dispatcher', 'member', 'livreur'], required: true },
+    status: { type: String, enum: ['active', 'inactive'], default: 'active' },
   },
   { timestamps: true }
 );
@@ -186,6 +202,8 @@ membershipSchema.index({ orgId: 1 });
 const LEDGER_TYPES = [
   'cod_expected', 'cash_collected', 'delivery_fee', 'commission', 'seller_due',
   'cash_handover', 'settlement_recorded', 'correction', 'discrepancy',
+  // Phase 2 company flow:
+  'company_fee', 'courier_handover', 'company_settlement',
 ];
 
 /**
@@ -198,7 +216,7 @@ const LEDGER_TYPES = [
  */
 const ledgerEntrySchema = new mongoose.Schema(
   {
-    sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     orgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null },
     type: { type: String, enum: LEDGER_TYPES, required: true },
     amount: { type: Number, required: true }, // MAD; signed for correction/discrepancy
@@ -207,6 +225,10 @@ const ledgerEntrySchema = new mongoose.Schema(
     orderNumber: { type: String, default: '', maxlength: 32 },
     livreurId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     providerName: { type: String, default: '', maxlength: 60 },
+    counterpartyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null, index: true },
+    companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null, index: true },
+    shipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shipment', default: null, index: true },
+    partnershipId: { type: mongoose.Schema.Types.ObjectId, ref: 'Partnership', default: null, index: true },
     idempotencyKey: { type: String, required: true, unique: true, maxlength: 200 },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     note: { type: String, default: '', maxlength: 300 },
@@ -240,8 +262,10 @@ ledgerEntrySchema.pre('save', function (next) {
  */
 const handoverSchema = new mongoose.Schema(
   {
-    sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     orgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null },
+    context: { type: String, enum: ['seller', 'company'], default: 'seller' },
+    companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null, index: true },
     livreurId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     amountReported: { type: Number, required: true, min: 0 },
     amountConfirmed: { type: Number, default: null, min: 0 },
@@ -285,6 +309,147 @@ const stockMovementSchema = new mongoose.Schema(
 );
 stockMovementSchema.index({ sellerId: 1, productId: 1, createdAt: -1 });
 
+
+/** Phase 2: seller<->company partnership — the only door for cross-org access. */
+const feeAgreementSchema = new mongoose.Schema({
+  deliveryFeeDefault: { type: Number, default: 20, min: 0, max: 100000 },
+  cityFees: [{ city: { type: String, maxlength: 80 }, fee: { type: Number, min: 0, max: 100000 } }],
+  returnFee: { type: Number, default: 0, min: 0, max: 100000 },
+  codFeePercent: { type: Number, default: 0, min: 0, max: 100 },
+}, { _id: false });
+
+const partnershipSchema = new mongoose.Schema({
+  sellerOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+  companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+  sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }, // seller owner user
+  status: { type: String, enum: ['invited', 'active', 'rejected', 'suspended'], default: 'invited', index: true },
+  invitedByOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  feeAgreement: { type: feeAgreementSchema, default: () => ({}) },
+  note: { type: String, default: '', maxlength: 300 },
+}, { timestamps: true });
+partnershipSchema.index({ sellerOrgId: 1, companyOrgId: 1 }, { unique: true });
+
+const SHIPMENT_STATUSES = [
+  'dispatched', 'accepted', 'rejected', 'assigned', 'out_for_delivery',
+  'delivered', 'refused', 'returned', 'returned_to_seller',
+];
+const SHIPMENT_ACTIVE = ['dispatched', 'accepted', 'assigned', 'out_for_delivery', 'refused', 'returned'];
+const ATTEMPT_REASONS = ['absent', 'wrong_address', 'unreachable', 'refused', 'other'];
+
+/**
+ * Phase 2 Shipment: company operations on a seller-owned Order.
+ * One order -> many shipments over time, one ACTIVE at a time (partial
+ * unique index). Order keeps stock/cash rules; Shipment carries dispatch,
+ * assignment, attempts and the fee snapshot (fees never rewrite history).
+ */
+const shipmentSchema = new mongoose.Schema({
+  orderId: { type: mongoose.Schema.Types.ObjectId, ref: 'Order', required: true },
+  sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  sellerOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+  companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+  partnershipId: { type: mongoose.Schema.Types.ObjectId, ref: 'Partnership', required: true },
+  code: { type: String, required: true, maxlength: 32 }, // order WSL number, ID only in barcode
+  status: { type: String, enum: SHIPMENT_STATUSES, default: 'dispatched', index: true },
+  codAmount: { type: Number, required: true, min: 0 },
+  city: { type: String, default: '', maxlength: 80 },
+  feeSnapshot: {
+    deliveryFee: { type: Number, default: 0, min: 0 },
+    codFee: { type: Number, default: 0, min: 0 },
+    returnFee: { type: Number, default: 0, min: 0 },
+    totalFee: { type: Number, default: 0, min: 0 },
+  },
+  assignedCourierId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
+  cashCollected: { type: Number, default: null, min: 0 },
+  refusalReason: { type: String, default: '', maxlength: 60 },
+  rejectReason: { type: String, default: '', maxlength: 300 },
+  attempts: [{
+    at: { type: Date, default: Date.now },
+    by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    reason: { type: String, enum: ATTEMPT_REASONS, default: 'absent' },
+    note: { type: String, default: '', maxlength: 300 },
+    rescheduleDate: { type: Date, default: null },
+  }],
+  history: [{
+    at: { type: Date, default: Date.now },
+    by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    from: { type: String, default: '' },
+    to: { type: String, required: true },
+    label: { type: String, default: '', maxlength: 300 },
+  }],
+  deliveredAt: { type: Date, default: null },
+}, { timestamps: true });
+shipmentSchema.index(
+  { orderId: 1 },
+  { unique: true, partialFilterExpression: { status: { $in: SHIPMENT_ACTIVE } } }
+);
+shipmentSchema.index({ companyOrgId: 1, status: 1, createdAt: -1 });
+shipmentSchema.index({ sellerOrgId: 1, status: 1, createdAt: -1 });
+
+/** Company -> seller settlement, two-sided (company reports, seller confirms).
+ *  Record-only: documents money that moved outside Wassel. */
+const companySettlementSchema = new mongoose.Schema({
+  partnershipId: { type: mongoose.Schema.Types.ObjectId, ref: 'Partnership', required: true, index: true },
+  sellerOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true, index: true },
+  sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  amountReported: { type: Number, required: true, min: 0 },
+  amountConfirmed: { type: Number, default: null, min: 0 },
+  status: { type: String, enum: ['reported', 'confirmed', 'discrepancy'], default: 'reported' },
+  reportedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  confirmedAt: { type: Date, default: null },
+  note: { type: String, default: '', maxlength: 300 },
+  idempotencyKey: { type: String, default: null, maxlength: 200 },
+}, { timestamps: true });
+companySettlementSchema.index(
+  { companyOrgId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
+
+/** Dispute flag on a shipment/settlement; resolution = compensating entry. */
+const disputeSchema = new mongoose.Schema({
+  partnershipId: { type: mongoose.Schema.Types.ObjectId, ref: 'Partnership', required: true, index: true },
+  sellerOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  companyOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  shipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shipment', default: null },
+  settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanySettlement', default: null },
+  raisedByOrgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  raisedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  reason: { type: String, required: true, maxlength: 500 },
+  amount: { type: Number, default: null },
+  status: { type: String, enum: ['open', 'resolved'], default: 'open', index: true },
+  resolutionNote: { type: String, default: '', maxlength: 500 },
+  correctionEntryId: { type: mongoose.Schema.Types.ObjectId, ref: 'LedgerEntry', default: null },
+  resolvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  resolvedAt: { type: Date, default: null },
+}, { timestamps: true });
+
+/** Append-only audit trail. No PII values in meta. */
+const auditLogSchema = new mongoose.Schema({
+  orgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', default: null, index: true },
+  actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  action: { type: String, required: true, maxlength: 80 },
+  entity: { type: String, required: true, maxlength: 40 },
+  entityId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  fromStatus: { type: String, default: '', maxlength: 40 },
+  toStatus: { type: String, default: '', maxlength: 40 },
+  meta: { type: mongoose.Schema.Types.Mixed, default: {} },
+}, { timestamps: true });
+auditLogSchema.index({ orgId: 1, createdAt: -1 });
+const auditImmutable = function (next) { next(new Error('AuditLog is append-only.')); };
+auditLogSchema.pre(['updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'deleteMany', 'findOneAndDelete'], auditImmutable);
+auditLogSchema.pre('save', function (next) { if (!this.isNew) return auditImmutable(next); return next(); });
+
+/** Stored response for Idempotency-Key replay (unique per org+key+route). */
+const idempotencyRecordSchema = new mongoose.Schema({
+  orgId: { type: mongoose.Schema.Types.ObjectId, ref: 'Organization', required: true },
+  key: { type: String, required: true, maxlength: 160 },
+  route: { type: String, required: true, maxlength: 160 },
+  statusCode: { type: Number, default: 200 },
+  response: { type: mongoose.Schema.Types.Mixed, default: {} },
+}, { timestamps: true });
+idempotencyRecordSchema.index({ orgId: 1, key: 1, route: 1 }, { unique: true });
+
 const counterSchema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
   seq: { type: Number, default: 0 },
@@ -314,7 +479,13 @@ async function nextSeq(sellerId, kind) {
 }
 
 module.exports = {
-  LEDGER_TYPES,
+  LEDGER_TYPES, SHIPMENT_STATUSES, SHIPMENT_ACTIVE, ATTEMPT_REASONS,
+  Partnership: mongoose.model('Partnership', partnershipSchema),
+  Shipment: mongoose.model('Shipment', shipmentSchema),
+  CompanySettlement: mongoose.model('CompanySettlement', companySettlementSchema),
+  Dispute: mongoose.model('Dispute', disputeSchema),
+  AuditLog: mongoose.model('AuditLog', auditLogSchema),
+  IdempotencyRecord: mongoose.model('IdempotencyRecord', idempotencyRecordSchema),
   User: mongoose.model('User', userSchema),
   Organization: mongoose.model('Organization', organizationSchema),
   Membership: mongoose.model('Membership', membershipSchema),

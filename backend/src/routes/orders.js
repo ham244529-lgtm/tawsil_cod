@@ -591,3 +591,5 @@ module.exports = router;
 module.exports.createOrder = createOrder;
 module.exports.findVisibleOrder = findVisibleOrder;
 module.exports.transitionOrder = transitionOrder;
+module.exports.stockPlan = stockPlan;
+module.exports.applyStockPlan = applyStockPlan;

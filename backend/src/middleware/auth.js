@@ -7,7 +7,7 @@ function signToken(user) {
     {
       sub: String(user._id),
       role: user.role,
-      sellerId: user.role === 'vendeur' ? String(user._id) : String(user.sellerId),
+      sellerId: user.role === 'vendeur' ? String(user._id) : (user.sellerId ? String(user.sellerId) : null),
       name: user.name,
     },
     process.env.JWT_SECRET,
@@ -32,14 +32,19 @@ async function requireAuth(req, res, next) {
   }
   try {
     const { User } = require('../models');
-    const user = await User.findById(payload.sub).select('name role sellerId').lean();
+    const user = await User.findById(payload.sub).select('name role sellerId active').lean();
     if (!user) return next(new DomainError(401, 'Compte introuvable, reconnecte-toi.'));
+    if (user.active === false) return next(new DomainError(401, 'Compte désactivé.'));
     req.user = {
       id: String(user._id),
       role: user.role,
-      sellerId: user.role === 'vendeur' ? String(user._id) : String(user.sellerId),
+      sellerId: user.role === 'vendeur' ? String(user._id)
+        : (user.sellerId ? String(user.sellerId) : null),
       name: user.name,
     };
+    // Phase 2 tenancy context: memberships drive company authorization.
+    const { membershipsForUser } = require('../services/org');
+    req.memberships = await membershipsForUser(user._id);
     return next();
   } catch (err) {
     return next(err);
